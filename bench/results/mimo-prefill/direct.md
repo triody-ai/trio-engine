@@ -120,7 +120,7 @@ The first 15 additional single-container applications through this comparison us
 
 ## Reproduce
 
-Use this revision with the three frozen modules below. The timing script takes only those exported files and synthetic tensors. The tests cover all 256 packed bytes crossed with 256 scale codes, including the signs of zero, overflow, NaNs, nonzero view offsets and unaligned DLPack imports. The older assembler branch was exercised on B300 by forcing the selection and checking compiled PTX, plus a simulated version boundary. Older hardware was not retested.
+Use revision `0f685f0` with the three frozen modules below. The timing script takes only those exported files and synthetic tensors. The tests cover all 256 packed bytes crossed with 256 scale codes, including the signs of zero, overflow, NaNs, nonzero view offsets and unaligned DLPack imports. The older assembler branch was exercised on B300 by forcing the selection and checking compiled PTX, plus a simulated version boundary. Older hardware was not retested.
 
 ```bash
 export PYTHONPATH="$PWD/python:$PWD/scripts"

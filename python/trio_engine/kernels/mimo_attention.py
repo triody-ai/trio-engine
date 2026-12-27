@@ -42,6 +42,29 @@ def _window_tile(
     return score, v
 
 
+@triton.jit
+def _scale_pair(score, peak, SCALE: tl.constexpr):
+    # Scale adjacent scores in one FP32x2 FMA. The per-row offset is
+    # broadcast by Triton. Keep both results in FP32 for the softmax sum.
+    return tl.inline_asm_elementwise(
+        """
+        {
+            .reg .b64 values, offsets, scale, result;
+            mov.b64 values, {$2, $3};
+            mov.b64 offsets, {$4, $5};
+            mov.b64 scale, {$6, $7};
+            fma.rn.f32x2 result, values, scale, offsets;
+            mov.b64 {$0, $1}, result;
+        }
+        """,
+        constraints="=r,=r,r,r,r,r,r,r",
+        dtype=tl.float32,
+        is_pure=True,
+        pack=2,
+        args=[score, (peak * -SCALE)[:, None], tl.full((), SCALE, tl.float32)],
+    )
+
+
 @triton.jit(do_not_specialize=["table_stride", "tiles"])
 def _paged(
     Q,
@@ -66,6 +89,7 @@ def _paged(
     SPLITS: tl.constexpr,
     M: tl.constexpr,
     N: tl.constexpr,
+    PAIR: tl.constexpr = False,
 ):
     # Query heads in a group share each load of the same KV head.
     pid = tl.program_id(0)
@@ -173,7 +197,10 @@ def _paged(
             ref = tl.where(new_peak == -float("inf"), 0.0, new_peak)
             if GLOBAL_PREFILL:
                 factor = tl.exp2((peak - ref) * LOG2_SCALE)
-                p = tl.exp2(score * LOG2_SCALE - ref[:, None] * LOG2_SCALE)
+                if PAIR:
+                    p = tl.exp2(_scale_pair(score, ref, LOG2_SCALE))
+                else:
+                    p = tl.exp2(score * LOG2_SCALE - ref[:, None] * LOG2_SCALE)
             else:
                 factor = tl.exp(peak - ref)
                 p = tl.exp(score - ref[:, None])
@@ -221,6 +248,7 @@ def attention(q, layer, spec, batch, sink):
     decode = batch.max_seqlen_q == 1 and len(q) == n
     splits = 32 if decode and not spec.window and sink is None else 1
     plan = ((0, len(q), splits),)
+    pair = False
     m, keys, warps, stages = (16 if decode else 64), 64, 4, 2
     if (
         spec.window == 128
@@ -234,6 +262,7 @@ def attention(q, layer, spec, batch, sink):
     elif not decode and not spec.window and torch.cuda.get_device_capability(q.device)[0] == 10:
         if batch.max_seqlen_q >= 256:
             m, keys, warps, stages = 128, 128, 8, 3
+            pair = torch.cuda.get_device_capability(q.device) == (10, 3)
             # Four FP32 partials cost 129 MiB at 1024 queries. Short prefixes
             # rarely cover the extra reduction, so use the host-side table width.
             capacity = batch.block_tables.shape[1] * layer.shape[2]
@@ -295,6 +324,7 @@ def attention(q, layer, spec, batch, sink):
             splits,
             m,
             keys,
+            PAIR=pair,
             num_warps=warps,
             num_stages=stages,
         )
