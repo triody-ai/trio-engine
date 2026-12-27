@@ -46,7 +46,7 @@ def test_mimo_grouped(tokens):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("tokens", [928, 2486])
+@pytest.mark.parametrize("tokens", [928, 2048, 2049, 2486])
 def test_mimo_grouped_full_stride(tokens):
     """Include the last expert in each sampled row of a full-size prefill."""
     from trio_engine.kernels.mimo_moe import grouped
@@ -147,3 +147,47 @@ def test_mimo_prefill_scale_codes():
             num_stages=4,
         )
         torch.testing.assert_close(out, expected, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("block,depth", [(64, 128), (128, 64)])
+def test_mimo_prefill_nibble_order(block, depth):
+    """Identity rows expose any permutation across byte, word and scale boundaries."""
+    from trio_engine.kernels.mimo_moe import _project
+    from trio_engine.kernels.reference import E2M1
+
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("SM103 prefill decode")
+    gen = torch.Generator(device="cuda").manual_seed(1007)
+    packed = torch.randint(256, (128 * 64 + 4,), device="cuda", dtype=torch.uint8, generator=gen)[4:].view(128, 64)
+    scales = torch.randint(116, 133, (128, 4), device="cuda", dtype=torch.uint8, generator=gen)
+    table = torch.tensor((*E2M1, *(-v for v in E2M1)), device="cuda")
+    vals = table[torch.stack((packed & 15, packed >> 4), -1).long()]
+    expected = (vals.view(128, 4, 32) * torch.exp2(scales.float() - 127)[..., None]).flatten(1).T.bfloat16()
+    x = torch.eye(128, device="cuda", dtype=torch.bfloat16)
+    order = torch.arange(128, device="cuda", dtype=torch.int32)
+    experts = torch.zeros(128 // block, device="cuda", dtype=torch.int32)
+    out = torch.empty_like(x)
+    _project[(1, len(experts))](
+        x,
+        packed,
+        scales,
+        order,
+        experts,
+        out,
+        128,
+        1,
+        128,
+        128,
+        packed.numel(),
+        scales.numel(),
+        1,
+        False,
+        True,
+        block,
+        128,
+        depth,
+        num_warps=4,
+        num_stages=3 if block == 64 else 4,
+    )
+    assert torch.equal(out, expected)

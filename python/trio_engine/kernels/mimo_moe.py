@@ -13,45 +13,45 @@ from .moe import align
 def _unpack(w, scale, BN: tl.constexpr, BK: tl.constexpr):
     # Each prmt selects four bytes from an eight-byte table. The tables
     # contain the low and high BF16 bytes of (0, .5, 1, 1.5, 2, 3, 4, 6).
-    # Load each packed byte once, then keep both results in its own lane.
-    # Only tl.join defines nibble order.
-    lo, hi = tl.inline_asm_elementwise(
+    # One 32-bit word holds eight nibbles in K order. Clear the signs
+    # before indexing, then merge them into the high bytes with lop3.
+    # Use explicit outputs so this never relies on assembly pack order.
+    a, b, c, d, e, f, g, h = tl.inline_asm_elementwise(
         """
         {
-            .reg .b32 x, s, m, lo, hi, q;
-            mov.b32 x, $4;
-            and.b32 m, x, 0x07070707;
-            shr.u32 q, m, 4;
-            or.b32 m, m, q;
-            prmt.b32 m, m, 0, 0x4420;
-            prmt.b32 lo, 0xc0800000, 0xc0804000, m;
-            prmt.b32 hi, 0x3f3f3f00, 0x40404040, m;
-            shl.b32 s, x, 4;
-            and.b32 s, s, 0x80808080;
-            or.b32 hi, hi, s;
-            prmt.b32 $0, lo, hi, 0x5140;
-            prmt.b32 $1, lo, hi, 0x7362;
-            shr.u32 x, x, 4;
-            and.b32 m, x, 0x07070707;
-            shr.u32 q, m, 4;
-            or.b32 m, m, q;
-            prmt.b32 m, m, 0, 0x4420;
-            prmt.b32 lo, 0xc0800000, 0xc0804000, m;
-            prmt.b32 hi, 0x3f3f3f00, 0x40404040, m;
-            shl.b32 s, x, 4;
-            and.b32 s, s, 0x80808080;
-            or.b32 hi, hi, s;
-            prmt.b32 $2, lo, hi, 0x5140;
-            prmt.b32 $3, lo, hi, 0x7362;
+            .reg .b32 x, m, q, hi, lo1, hi1, lo2, hi2, t, y;
+            mov.b32 x, $8;
+            and.b32 m, x, 0x77777777;
+            shr.u32 q, m, 16;
+            prmt.b32 lo1, 0xc0800000, 0xc0804000, m;
+            prmt.b32 lo2, 0xc0800000, 0xc0804000, q;
+            prmt.b32 hi1, 0x3f3f3f00, 0x40404040, m;
+            prmt.b32 hi2, 0x3f3f3f00, 0x40404040, q;
+            shl.b32 t, x, 4;
+            prmt.b32 hi, t, x, 0x5140;
+            lop3.b32 hi, hi, 0x80808080, hi1, 0xea;
+            prmt.b32 y, lo1, hi, 0x5140;
+            mov.b32 {$0,$1}, y;
+            prmt.b32 y, lo1, hi, 0x7362;
+            mov.b32 {$2,$3}, y;
+            prmt.b32 hi, t, x, 0x7362;
+            lop3.b32 hi, hi, 0x80808080, hi2, 0xea;
+            prmt.b32 y, lo2, hi, 0x5140;
+            mov.b32 {$4,$5}, y;
+            prmt.b32 y, lo2, hi, 0x7362;
+            mov.b32 {$6,$7}, y;
         }
         """,
-        constraints="=r,=r,=r,=r,r",
-        dtype=(tl.bfloat16, tl.bfloat16),
+        constraints="=h,=h,=h,=h,=h,=h,=h,=h,r",
+        dtype=(tl.bfloat16,) * 8,
         is_pure=True,
-        pack=4,
+        pack=1,
         args=[w],
     )
-    v = tl.join(lo, hi).reshape(BN, BK // 32, 32)
+    # Pair bytes from each half so the final join restores a,b,...,h.
+    p = tl.join(tl.join(a, e), tl.join(c, g))
+    q = tl.join(tl.join(b, f), tl.join(d, h))
+    v = tl.join(p, q).reshape(BN, BK // 32, 32)
     # Match dot_scaled on SM103. Code 0 maps to zero, 255 to a quiet NaN.
     scale = tl.where(scale == 255, 0x7FC0, scale.to(tl.int32) << 7).to(tl.uint16).to(tl.bfloat16, bitcast=True)
     return tl.inline_asm_elementwise(
@@ -98,18 +98,28 @@ def _project(
     column = tl.program_id(0) if PREFILL else tl.program_id(1)
     n = column * BN + tl.arange(0, BN)
     valid = pair < pairs
-    acc = tl.zeros((BM, BN), tl.float32)
+    # Put the 128 decoded weight rows on the M axis for SM103 MMA.
+    if PREFILL:
+        acc = tl.zeros((BN, BM), tl.float32)
+    else:
+        acc = tl.zeros((BM, BN), tl.float32)
     for base in range(0, K, BK):
         k = base + tl.arange(0, BK)
         x = tl.load(X + (pair[:, None] // TOP) * K + k[None, :], mask=valid[:, None], other=0.0)
-        b = base // 2 + tl.arange(0, BK // 2)
-        w = tl.load(W + expert * STRIDE + n[:, None] * (K // 2) + b[None, :])
+        if PREFILL:
+            b = base // 8 + tl.arange(0, BK // 8)
+            w = tl.load(W.to(tl.pointer_type(tl.uint32)) + expert * (STRIDE // 4) + n[:, None] * (K // 8) + b[None, :])
+        else:
+            b = base // 2 + tl.arange(0, BK // 2)
+            w = tl.load(W + expert * STRIDE + n[:, None] * (K // 2) + b[None, :])
         s = base // 32 + tl.arange(0, BK // 32)
         scale = tl.load(Scale + expert * SCALE_STRIDE + n[:, None] * (K // 32) + s[None, :])
         if PREFILL:
-            acc = tl.dot(x, tl.trans(_unpack(w, scale, BN, BK)), acc)
+            acc = tl.dot(_unpack(w, scale, BN, BK), tl.trans(x), acc)
         else:
             acc = tl.dot_scaled(x, None, "bf16", tl.trans(w), scale, "e2m1", acc)
+    if PREFILL:
+        acc = tl.trans(acc)
     tl.store(Out + pair[:, None] * N + n[None, :], acc.to(tl.bfloat16), mask=valid[:, None])
 
 
@@ -188,14 +198,18 @@ def grouped(x, ids, mix, weights, *, tile=None):
         and mix.dtype == torch.float32
         and mix.is_contiguous()
         and all(t.dtype == torch.uint8 for pair in weights for t in pair)
+        and all(packed.storage_offset() % 4 == 0 and packed.stride(0) % 4 == 0 for packed, _ in weights)
         and x.is_cuda
         and torch.cuda.get_device_capability(x.device) == (10, 3)
     )
     if prefill:
-        # Above 59 pairs per expert, padding costs less than decoding
-        # weights twice for experts spilling past their first 64 rows.
-        block = 128 if pairs > count * 59 else 64
-        bn, bk, warps, stages = 128, 64, 4, 3
+        # Once average fan-in exceeds 64, decoding weights twice per
+        # expert costs more than padding. Keep shared memory bounded
+        # by halving the K tile for the larger accumulator.
+        if pairs > count * 64:
+            block, bn, bk, warps, stages = 128, 128, 64, 4, 4
+        else:
+            block, bn, bk, warps, stages = 64, 128, 128, 4, 3
     else:
         block, bn, bk, warps, stages = tile or tiles(pairs, count, x.shape[1], gate[0].shape[1])
     if single:
