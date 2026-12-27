@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import cache
+
 import torch
 import triton
 import triton.language as tl
@@ -9,39 +11,68 @@ import triton.language as tl
 from .moe import align
 
 
+@cache
+def _native_unpack():
+    # SM103 only. Triton chooses its PTX dialect from the assembler it
+    # actually invokes, which can be newer than the PyTorch CUDA runtime.
+    try:
+        from triton.backends.nvidia.compiler import get_ptxas, ptx_get_version
+
+        return ptx_get_version(get_ptxas(103).version) >= 92
+    except (ImportError, AttributeError, TypeError, ValueError, RuntimeError):
+        return False
+
+
 @triton.jit
-def _unpack(w, scale, BN: tl.constexpr, BK: tl.constexpr):
-    # Each prmt selects four bytes from an eight-byte table. The tables
-    # contain the low and high BF16 bytes of (0, .5, 1, 1.5, 2, 3, 4, 6).
-    # One 32-bit word holds eight nibbles in K order. Clear the signs
-    # before indexing, then merge them into the high bytes with lop3.
-    # Use explicit outputs so this never relies on assembly pack order.
-    a, b, c, d, e, f, g, h = tl.inline_asm_elementwise(
+def _unpack(w, scale, BN: tl.constexpr, BK: tl.constexpr, DIRECT: tl.constexpr):
+    # E2M1 stores the earlier element in the low nibble. PTX 9.2
+    # converts both signed nibbles of a byte to BF16 in that order.
+    # Older assemblers keep the byte lookup for the same eight BF16 values.
+    convert: tl.constexpr = (
         """
-        {
-            .reg .b32 x, m, q, hi, lo1, hi1, lo2, hi2, t, y;
-            mov.b32 x, $8;
-            and.b32 m, x, 0x77777777;
-            shr.u32 q, m, 16;
-            prmt.b32 lo1, 0xc0800000, 0xc0804000, m;
-            prmt.b32 lo2, 0xc0800000, 0xc0804000, q;
-            prmt.b32 hi1, 0x3f3f3f00, 0x40404040, m;
-            prmt.b32 hi2, 0x3f3f3f00, 0x40404040, q;
-            shl.b32 t, x, 4;
-            prmt.b32 hi, t, x, 0x5140;
-            lop3.b32 hi, hi, 0x80808080, hi1, 0xea;
-            prmt.b32 y, lo1, hi, 0x5140;
-            mov.b32 {$0,$1}, y;
-            prmt.b32 y, lo1, hi, 0x7362;
-            mov.b32 {$2,$3}, y;
-            prmt.b32 hi, t, x, 0x7362;
-            lop3.b32 hi, hi, 0x80808080, hi2, 0xea;
-            prmt.b32 y, lo2, hi, 0x5140;
-            mov.b32 {$4,$5}, y;
-            prmt.b32 y, lo2, hi, 0x7362;
-            mov.b32 {$6,$7}, y;
-        }
-        """,
+            {
+                .reg .b8 a,b,c,d;
+                .reg .b32 y;
+                mov.b32 {a,b,c,d}, $8;
+                cvt.rn.bf16x2.e2m1x2 y, a;
+                mov.b32 {$0,$1}, y;
+                cvt.rn.bf16x2.e2m1x2 y, b;
+                mov.b32 {$2,$3}, y;
+                cvt.rn.bf16x2.e2m1x2 y, c;
+                mov.b32 {$4,$5}, y;
+                cvt.rn.bf16x2.e2m1x2 y, d;
+                mov.b32 {$6,$7}, y;
+            }
+            """
+        if DIRECT
+        else """
+            {
+                .reg .b32 x, m, q, hi, lo1, hi1, lo2, hi2, t, y;
+                mov.b32 x, $8;
+                and.b32 m, x, 0x77777777;
+                shr.u32 q, m, 16;
+                prmt.b32 lo1, 0xc0800000, 0xc0804000, m;
+                prmt.b32 lo2, 0xc0800000, 0xc0804000, q;
+                prmt.b32 hi1, 0x3f3f3f00, 0x40404040, m;
+                prmt.b32 hi2, 0x3f3f3f00, 0x40404040, q;
+                shl.b32 t, x, 4;
+                prmt.b32 hi, t, x, 0x5140;
+                lop3.b32 hi, hi, 0x80808080, hi1, 0xea;
+                prmt.b32 y, lo1, hi, 0x5140;
+                mov.b32 {$0,$1}, y;
+                prmt.b32 y, lo1, hi, 0x7362;
+                mov.b32 {$2,$3}, y;
+                prmt.b32 hi, t, x, 0x7362;
+                lop3.b32 hi, hi, 0x80808080, hi2, 0xea;
+                prmt.b32 y, lo2, hi, 0x5140;
+                mov.b32 {$4,$5}, y;
+                prmt.b32 y, lo2, hi, 0x7362;
+                mov.b32 {$6,$7}, y;
+            }
+            """
+    )
+    a, b, c, d, e, f, g, h = tl.inline_asm_elementwise(
+        convert,
         constraints="=h,=h,=h,=h,=h,=h,=h,=h,r",
         dtype=(tl.bfloat16,) * 8,
         is_pure=True,
@@ -84,6 +115,7 @@ def _project(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    DIRECT: tl.constexpr = False,
     BULK: tl.constexpr = False,
 ):
     group = tl.program_id(1) if PREFILL else tl.program_id(0)
@@ -91,39 +123,47 @@ def _project(
     expert = tl.load(Experts + group).to(tl.int64)
     if expert >= E:
         return
-    m = tl.arange(0, BM)
-    if SINGLE:
-        pair = tl.where(m == 0, group, pairs)
-    else:
-        pair = tl.load(Order + group * BM + m)
-    column = tl.program_id(0) if PREFILL else tl.program_id(1)
-    n = column * BN + tl.arange(0, BN)
-    valid = pair < pairs
-    # Put the 128 decoded weight rows on the M axis for SM103 MMA.
-    if PREFILL:
-        acc = tl.zeros((BN, BM), tl.float32)
-    else:
-        acc = tl.zeros((BM, BN), tl.float32)
-    for base in range(0, K, BK):
-        k = base + tl.arange(0, BK)
-        x = tl.load(X + (pair[:, None] // TOP) * K + k[None, :], mask=valid[:, None], other=0.0)
-        if BULK:
-            w = W.load([expert.to(tl.int32), column * BN, base // 8]).reshape(BN, BK // 8)
-        elif PREFILL:
-            b = base // 8 + tl.arange(0, BK // 8)
-            w = tl.load(W.to(tl.pointer_type(tl.uint32)) + expert * (STRIDE // 4) + n[:, None] * (K // 8) + b[None, :])
-        else:
-            b = base // 2 + tl.arange(0, BK // 2)
-            w = tl.load(W + expert * STRIDE + n[:, None] * (K // 2) + b[None, :])
-        s = base // 32 + tl.arange(0, BK // 32)
-        scale = tl.load(Scale + expert * SCALE_STRIDE + n[:, None] * (K // 32) + s[None, :])
-        if PREFILL:
-            acc = tl.dot(_unpack(w, scale, BN, BK), tl.trans(x), acc)
-        else:
-            acc = tl.dot_scaled(x, None, "bf16", tl.trans(w), scale, "e2m1", acc)
-    if PREFILL:
-        acc = tl.trans(acc)
-    tl.store(Out + pair[:, None] * N + n[None, :], acc.to(tl.bfloat16), mask=valid[:, None])
+    order = Order + group * BM if not SINGLE else Order
+    # Scatter fills each expert from the left, with a suffix of sentinel
+    # pairs. A sentinel at the midpoint proves the whole upper half is empty.
+    narrow = tl.load(order + BM // 2) == pairs if DIRECT else False
+    for trim in tl.static_range(2 if DIRECT else 1):
+        if narrow == trim:
+            m = tl.arange(0, BM >> trim)
+            if SINGLE:
+                pair = tl.where(m == 0, group, pairs)
+            else:
+                pair = tl.load(order + m)
+            column = tl.program_id(0) if PREFILL else tl.program_id(1)
+            n = column * BN + tl.arange(0, BN)
+            valid = pair < pairs
+            # Put the 128 decoded weight rows on the M axis for SM103 MMA.
+            if PREFILL:
+                acc = tl.zeros((BN, BM >> trim), tl.float32)
+            else:
+                acc = tl.zeros((BM >> trim, BN), tl.float32)
+            for base in range(0, K, BK):
+                k = base + tl.arange(0, BK)
+                x = tl.load(X + (pair[:, None] // TOP) * K + k[None, :], mask=valid[:, None], other=0.0)
+                if BULK:
+                    w = W.load([expert.to(tl.int32), column * BN, base // 8]).reshape(BN, BK // 8)
+                elif PREFILL:
+                    b = base // 8 + tl.arange(0, BK // 8)
+                    w = tl.load(
+                        W.to(tl.pointer_type(tl.uint32)) + expert * (STRIDE // 4) + n[:, None] * (K // 8) + b[None, :]
+                    )
+                else:
+                    b = base // 2 + tl.arange(0, BK // 2)
+                    w = tl.load(W + expert * STRIDE + n[:, None] * (K // 2) + b[None, :])
+                s = base // 32 + tl.arange(0, BK // 32)
+                scale = tl.load(Scale + expert * SCALE_STRIDE + n[:, None] * (K // 32) + s[None, :])
+                if PREFILL:
+                    acc = tl.dot(_unpack(w, scale, BN, BK, DIRECT), tl.trans(x), acc)
+                else:
+                    acc = tl.dot_scaled(x, None, "bf16", tl.trans(w), scale, "e2m1", acc)
+            if PREFILL:
+                acc = tl.trans(acc)
+            tl.store(Out + pair[:, None] * N + n[None, :], acc.to(tl.bfloat16), mask=valid[:, None])
 
 
 def tiles(pairs, count, hidden, middle):
@@ -201,10 +241,14 @@ def grouped(x, ids, mix, weights, *, tile=None):
         and mix.dtype == torch.float32
         and mix.is_contiguous()
         and all(t.dtype == torch.uint8 for pair in weights for t in pair)
-        and all(packed.storage_offset() % 4 == 0 and packed.stride(0) % 4 == 0 for packed, _ in weights)
+        and all(
+            packed.storage_offset() % 4 == 0 and packed.data_ptr() % 4 == 0 and packed.stride(0) % 4 == 0
+            for packed, _ in weights
+        )
         and x.is_cuda
         and torch.cuda.get_device_capability(x.device) == (10, 3)
     )
+    direct = prefill and _native_unpack()
     if prefill:
         # Once average fan-in exceeds 64, decoding weights twice per
         # expert costs more than padding. Keep shared memory bounded
@@ -229,11 +273,11 @@ def grouped(x, ids, mix, weights, *, tile=None):
             raise ValueError("MiMo projection requires whole N and K tiles")
         out = torch.empty((pairs, width), device=x.device, dtype=x.dtype)
         grid = (width // bn, experts.numel()) if prefill else (experts.numel(), width // bn)
-        # SM103 bulk transfers amortize descriptor setup on the deeper K tile.
+        # Direct unpack also pays for bulk transfers on the smaller K tile.
         bulk = (
             prefill
-            and bk == 128
-            and packed.storage_offset() % 16 == 0
+            and (bk == 128 or direct)
+            and packed.data_ptr() % 16 == 0
             and packed.stride(1) == packed.shape[2]
             and packed.stride(2) == 1
             and packed.stride(0) % 16 == 0
@@ -262,6 +306,7 @@ def grouped(x, ids, mix, weights, *, tile=None):
             block,
             bn,
             bk,
+            DIRECT=direct,
             BULK=bulk,
             num_warps=warps,
             num_stages=stages,

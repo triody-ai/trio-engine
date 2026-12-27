@@ -46,15 +46,21 @@ def test_mimo_grouped(tokens):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("tokens", [928, 2048, 2049, 2486])
-def test_mimo_grouped_full_stride(tokens):
+@pytest.mark.parametrize("tokens, offset", [(928, 0), (2048, 0), (2049, 0), (2486, 0), (672, 1), (672, 4)])
+def test_mimo_grouped_full_stride(tokens, offset):
     """Include the last expert in each sampled row of a full-size prefill."""
     from trio_engine.kernels.mimo_moe import grouped
     from trio_engine.kernels.reference import E2M1
 
     torch.manual_seed(109)
     size = 4096 * 2048
-    data = torch.randint(256, (256, 3, size // 2 + size // 32), device="cuda", dtype=torch.uint8)
+    span = size // 2 + size // 32
+    data = torch.randint(256, (256 * 3 * span + offset,), device="cuda", dtype=torch.uint8)
+    if offset:
+        # Imported storage can start at an unaligned address with zero offset.
+        data = torch.from_dlpack(data[offset:])
+        assert data.storage_offset() == 0 and data.data_ptr() % 16 == offset
+    data = data.view(256, 3, span)
     views = []
     for i in range(3):
         n, k = (4096, 2048) if i == 2 else (2048, 4096)
@@ -199,3 +205,56 @@ def test_mimo_prefill_nibble_order(block, depth, bulk):
         num_stages=3 if block == 64 else 4,
     )
     assert torch.equal(out, expected)
+
+
+@pytest.mark.gpu
+def test_mimo_prefill_exact_unpack():
+    """Every byte crossed with every scale, including both signs of zero."""
+    import triton
+    import triton.language as tl
+
+    from trio_engine.kernels.mimo_moe import _native_unpack, _unpack
+    from trio_engine.kernels.reference import E2M1
+
+    if torch.cuda.get_device_capability() != (10, 3) or not _native_unpack():
+        pytest.skip("SM103 with PTX 9.2 or later")
+
+    @triton.jit
+    def unpack(W, S, O, DIRECT: tl.constexpr):
+        i = tl.program_id(0)
+        words = tl.load(W + i * 256 + tl.arange(0, 256)).reshape(32, 8)
+        scale = tl.load(S + i * 64 + tl.arange(0, 64)).reshape(32, 2)
+        v = _unpack(words, scale, 32, 64, DIRECT)
+        tl.store(O + i * 2048 + tl.arange(0, 2048), v.reshape(2048))
+
+    # Each scale applies to all 256 packed byte values.
+    packed = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(256, 1)
+    scale = torch.arange(256, device="cuda", dtype=torch.uint8)[:, None].expand(-1, 16).contiguous()
+    values = torch.tensor((*E2M1, *(-v for v in E2M1)), device="cuda")
+    decoded = values[torch.stack((packed & 15, packed >> 4), -1).long()].flatten(1)
+    factor = torch.exp2(scale[:, 0].float() - 127)
+    factor[0], factor[255] = 0, torch.nan
+    expected = (decoded * factor[:, None]).bfloat16()
+    for direct in (False, True):
+        out = torch.empty_like(expected)
+        unpack[(64,)](packed.view(torch.int32), scale, out, direct)
+        assert torch.equal(out[:-1].view(torch.int16), expected[:-1].view(torch.int16))
+        assert out[-1].isnan().all()
+
+
+@pytest.mark.gpu
+def test_mimo_unpack_assembler_guard(monkeypatch):
+    """PTX 9.1 must retain the lookup even when a Blackwell device is present."""
+    from types import SimpleNamespace
+
+    from triton.backends.nvidia import compiler
+
+    from trio_engine.kernels.mimo_moe import _native_unpack
+
+    if not hasattr(compiler, "ptx_get_version") or not hasattr(compiler, "get_ptxas"):
+        assert not _native_unpack()
+        return
+    monkeypatch.setattr(compiler, "ptx_get_version", lambda v: {"13.1": 91, "13.2": 92}[v])
+    for version, supported in (("13.1", False), ("13.2", True)):
+        monkeypatch.setattr(compiler, "get_ptxas", lambda _, v=version: SimpleNamespace(version=v))
+        assert _native_unpack.__wrapped__() is supported
