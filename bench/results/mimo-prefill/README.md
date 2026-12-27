@@ -2,6 +2,8 @@
 
 At 945 queries and 32,499 positions, the selected operations across 48 layers dropped from 120.9 to 81.3 ms. The largest gain came from decoding packed expert weights during matrix multiplication. At 2,486 queries and 171,168 positions, dense global attention still dominates and the gain shrinks to 1.10×.
 
+A [follow-up on bulk transfers](bulk.md) measures a further improvement to aligned expert loads.
+
 ## Workload and scope
 
 The 945-row case represents a common shape in a 5 Hz trace. Of 81 prefills, 71 had 889–1,024 queries and accounted for 88.36% of recorded prefill time. A separate 4 Hz trace had 40 of 205 requests above 1,024 queries, accounting for 37.29% of prefill time. Those traces informed shape selection only. Their timings and media never entered the benchmark.
@@ -77,7 +79,7 @@ This pass used 14 single-container Modal apps. Charging the full app lifetime pl
 
 ## Reproduce
 
-From the PR checkout on a B300 with CUPTI, without model weights, run the following. The eager replay deliberately includes no model loader or production backend.
+From commit `9fe46bd` on a B300 with CUPTI, without model weights, run the following. The eager replay deliberately includes no model loader or production backend.
 
 ```bash
 export PYTHONPATH=python:scripts
