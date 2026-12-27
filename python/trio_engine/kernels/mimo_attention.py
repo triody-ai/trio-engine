@@ -9,6 +9,39 @@ import triton.language as tl
 from .paged import _decode_merge
 
 
+@triton.jit
+def _window_tile(
+    KV,
+    TABLE,
+    first,
+    pos,
+    length,
+    h,
+    q0,
+    q1,
+    PPC: tl.constexpr,
+    TPP: tl.constexpr,
+    chunk: tl.constexpr,
+    page: tl.constexpr,
+    row: tl.constexpr,
+    N: tl.constexpr,
+):
+    k = first + tl.arange(0, N)
+    ok = (k >= 0) & (k < length)
+    pid = tl.load(TABLE + k // TPP, mask=ok, other=0)
+    base = (pid // PPC).to(tl.int64) * chunk + (pid % PPC) * page + (k % TPP) * row
+    x = KV + base[:, None] + h * 192
+    k0 = tl.load(x + tl.arange(0, 128)[None, :], mask=ok[:, None], other=0.0)
+    k1 = tl.load(x + 128 + tl.arange(0, 64)[None, :], mask=ok[:, None], other=0.0)
+    score = tl.dot(q0, tl.trans(k0))
+    score = tl.dot(q1, tl.trans(k1), score)
+    age = pos[:, None] - k[None, :]
+    score = tl.where((age >= 0) & (age < 128) & ok[None, :], score * 0.07216878364870322, -float("inf"))
+    value = KV + base[:, None] + tl.num_programs(1) * 192 + h * 128
+    v = tl.load(value + tl.arange(0, 128)[None, :], mask=ok[:, None], other=0.0)
+    return score, v
+
+
 @triton.jit(do_not_specialize=["table_stride", "tiles"])
 def _paged(
     Q,
@@ -57,6 +90,27 @@ def _paged(
     q_ptr = Q + (start + loc).to(tl.int64) * q_stride + head * 192
     q0 = tl.load(q_ptr[:, None] + d[None, :], mask=valid[:, None], other=0.0)
     q1 = tl.load(q_ptr[:, None] + 128 + tail[None, :], mask=valid[:, None], other=0.0)
+    if WINDOW == 128 and M == 128 and GROUP == 8 and BIAS:
+        # Sixteen adjacent queries span at most 143 distinct keys. Load a
+        # full window plus a 16-key tail and normalize once, including the sink.
+        first_window = length - count + tile * (M // GROUP) - 127
+        table = TABLE + b * table_stride
+        logits, values = _window_tile(
+            KV, table, first_window, pos, length, h, q0, q1, PPC, TPP, chunk_stride, page_stride, token_stride, 128
+        )
+        extra, more = _window_tile(
+            KV, table, first_window + 128, pos, length, h, q0, q1, PPC, TPP, chunk_stride, page_stride, token_stride, 16
+        )
+        sink = tl.load(SINK + head).to(tl.float32)
+        peak_window = tl.maximum(sink, tl.maximum(tl.max(logits, 1), tl.max(extra, 1)))
+        prob = tl.exp(logits - peak_window[:, None])
+        rest = tl.exp(extra - peak_window[:, None])
+        total = tl.exp(sink - peak_window) + tl.sum(prob, 1) + tl.sum(rest, 1)
+        weighted = tl.dot(prob.to(values.dtype), values)
+        weighted = tl.dot(rest.to(more.dtype), more, weighted)
+        out_offset = (start + loc) * (tl.num_programs(1) * GROUP) + head
+        tl.store(O + out_offset[:, None] * 128 + d[None, :], weighted * (1.0 / total[:, None]), mask=valid[:, None])
+        return
     if BIAS:
         # The LM sink has zero value and contributes exactly once to the denominator.
         peak = tl.load(SINK + head).to(tl.float32)
@@ -165,7 +219,16 @@ def attention(q, layer, spec, batch, sink):
     splits = 32 if decode and not spec.window and sink is None else 1
     plan = ((0, len(q), splits),)
     m, keys, warps, stages = (16 if decode else 64), 64, 4, 2
-    if not decode and not spec.window and torch.cuda.get_device_capability(q.device)[0] == 10:
+    if (
+        spec.window == 128
+        and group == 8
+        and sink is not None
+        and batch.max_seqlen_q >= 672
+        and q.dtype == torch.bfloat16
+        and torch.cuda.get_device_capability(q.device) == (10, 3)
+    ):
+        m = 128
+    elif not decode and not spec.window and torch.cuda.get_device_capability(q.device)[0] == 10:
         if batch.max_seqlen_q >= 256:
             m, keys, warps, stages = 128, 128, 8, 3
             # Four FP32 partials cost 129 MiB at 1024 queries. Short prefixes
