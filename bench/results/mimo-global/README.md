@@ -1,5 +1,7 @@
 # MiMo global prefill on one B300
 
+This first pass records commit `493c3fc`. See the [second pass](second-pass.md) for the current kernel, its profiles and replay commands.
+
 ## Scope
 
 The native attention module in commit `5205b37` came from the local MiMo development checkout at base `8c3710f`. The target branch lacks the native model executor. This benchmark calls the operator directly, with no model weights or service. Each time includes the entire attention call, including split reduction when enabled.
