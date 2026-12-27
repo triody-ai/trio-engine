@@ -113,7 +113,7 @@ def main():
     for seed in (831, 1729):
         torch.manual_seed(seed)
         weights = layer()
-        for rows, skew in [(928, False), (928, True), (672, False), (1739, False)]:
+        for rows, skew in [(928, False), (928, True), (672, False), (1739, False), (2486, False), (4096, False)]:
             args = inputs(rows, skew, weights)
             result = compare(ops, args, opts.runs)
             result.update(seed=seed, skew=skew, gpu=torch.cuda.get_device_name(), torch=torch.__version__)

@@ -9,6 +9,61 @@ import triton.language as tl
 from .moe import align
 
 
+@triton.jit
+def _unpack(w, scale, BN: tl.constexpr, BK: tl.constexpr):
+    # Each prmt selects four bytes from an eight-byte table. The tables
+    # contain the low and high BF16 bytes of (0, .5, 1, 1.5, 2, 3, 4, 6).
+    # Load each packed byte once, then keep both results in its own lane.
+    # Only tl.join defines nibble order.
+    lo, hi = tl.inline_asm_elementwise(
+        """
+        {
+            .reg .b32 x, s, m, lo, hi, q;
+            mov.b32 x, $4;
+            and.b32 m, x, 0x07070707;
+            shr.u32 q, m, 4;
+            or.b32 m, m, q;
+            prmt.b32 m, m, 0, 0x4420;
+            prmt.b32 lo, 0xc0800000, 0xc0804000, m;
+            prmt.b32 hi, 0x3f3f3f00, 0x40404040, m;
+            shl.b32 s, x, 4;
+            and.b32 s, s, 0x80808080;
+            or.b32 hi, hi, s;
+            prmt.b32 $0, lo, hi, 0x5140;
+            prmt.b32 $1, lo, hi, 0x7362;
+            shr.u32 x, x, 4;
+            and.b32 m, x, 0x07070707;
+            shr.u32 q, m, 4;
+            or.b32 m, m, q;
+            prmt.b32 m, m, 0, 0x4420;
+            prmt.b32 lo, 0xc0800000, 0xc0804000, m;
+            prmt.b32 hi, 0x3f3f3f00, 0x40404040, m;
+            shl.b32 s, x, 4;
+            and.b32 s, s, 0x80808080;
+            or.b32 hi, hi, s;
+            prmt.b32 $2, lo, hi, 0x5140;
+            prmt.b32 $3, lo, hi, 0x7362;
+        }
+        """,
+        constraints="=r,=r,=r,=r,r",
+        dtype=(tl.bfloat16, tl.bfloat16),
+        is_pure=True,
+        pack=4,
+        args=[w],
+    )
+    v = tl.join(lo, hi).reshape(BN, BK // 32, 32)
+    # Match dot_scaled on SM103. Code 0 maps to zero, 255 to a quiet NaN.
+    scale = tl.where(scale == 255, 0x7FC0, scale.to(tl.int32) << 7).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    return tl.inline_asm_elementwise(
+        "mul.rn.bf16x2 $0, $1, $2;",
+        constraints="=r,r,r",
+        dtype=tl.bfloat16,
+        is_pure=True,
+        pack=2,
+        args=[v, scale[:, :, None]],
+    ).reshape(BN, BK)
+
+
 @triton.jit(do_not_specialize=["pairs"])
 def _project(
     X,
@@ -25,11 +80,12 @@ def _project(
     SCALE_STRIDE: tl.constexpr,
     TOP: tl.constexpr,
     SINGLE: tl.constexpr,
+    PREFILL: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
-    group = tl.program_id(0)
+    group = tl.program_id(1) if PREFILL else tl.program_id(0)
     # The last experts start beyond 2 GiB in a release layer.
     expert = tl.load(Experts + group).to(tl.int64)
     if expert >= E:
@@ -39,7 +95,8 @@ def _project(
         pair = tl.where(m == 0, group, pairs)
     else:
         pair = tl.load(Order + group * BM + m)
-    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    column = tl.program_id(0) if PREFILL else tl.program_id(1)
+    n = column * BN + tl.arange(0, BN)
     valid = pair < pairs
     acc = tl.zeros((BM, BN), tl.float32)
     for base in range(0, K, BK):
@@ -49,8 +106,10 @@ def _project(
         w = tl.load(W + expert * STRIDE + n[:, None] * (K // 2) + b[None, :])
         s = base // 32 + tl.arange(0, BK // 32)
         scale = tl.load(Scale + expert * SCALE_STRIDE + n[:, None] * (K // 32) + s[None, :])
-        # Byte order is low nibble first. Scales keep their [N, K/32] layout.
-        acc = tl.dot_scaled(x, None, "bf16", tl.trans(w), scale, "e2m1", acc)
+        if PREFILL:
+            acc = tl.dot(x, tl.trans(_unpack(w, scale, BN, BK)), acc)
+        else:
+            acc = tl.dot_scaled(x, None, "bf16", tl.trans(w), scale, "e2m1", acc)
     tl.store(Out + pair[:, None] * N + n[None, :], acc.to(tl.bfloat16), mask=valid[:, None])
 
 
@@ -67,15 +126,82 @@ def tiles(pairs, count, hidden, middle):
     return 64, 128, 64, 4, 3
 
 
+@triton.jit
+def _combine(P, Mix, Out, D: tl.constexpr, T: tl.constexpr, B: tl.constexpr):
+    row = tl.program_id(0)
+    t = tl.arange(0, T)
+    d = tl.program_id(1) * B + tl.arange(0, B)
+    p = tl.load(P + (row * T + t[:, None]) * D + d[None, :])
+    w = tl.load(Mix + row * T + t)
+    tl.store(Out + row * D + d, tl.sum(p.to(tl.float32) * w[:, None], axis=0))
+
+
+@triton.jit
+def _prefix(Ids, Start, M, K: tl.constexpr, B: tl.constexpr):
+    i = tl.arange(0, K)
+    ids = tl.load(Ids + i, mask=i < M, other=0).to(tl.int32)
+    cnt = tl.histogram(ids, 256, mask=(i < M) & (ids >= 0) & (ids < 256))
+    padded = (cnt + B - 1) // B * B
+    tl.store(Start + tl.arange(0, 256), tl.cumsum(padded, 0) - padded)
+
+
+@triton.jit
+def _scatter(Ids, Start, Order, Experts, M, B: tl.constexpr, L: tl.constexpr):
+    i = tl.program_id(0) * L + tl.arange(0, L)
+    e = tl.load(Ids + i, mask=i < M, other=0).to(tl.int32)
+    valid = (i < M) & (e >= 0) & (e < 256)
+    pos = tl.atomic_add(Start + e, 1, mask=valid, sem="relaxed")
+    tl.store(Order + pos, i, mask=valid)
+    tl.store(Experts + pos // B, e, mask=valid & ((pos % B) == 0))
+
+
+def _align_prefill(ids, block):
+    # At most block - 1 holes per expert. Atomic positions can reorder
+    # pairs within an expert since _project scatters to original pair IDs.
+    m = ids.numel()
+    ids = ids.flatten()
+    kwargs = dict(dtype=torch.int32, device=ids.device)
+    start = torch.empty(256, **kwargs)
+    n = (m + 256 * (block - 1)) // block
+    order = torch.full((n * block,), m, **kwargs)
+    experts = torch.full((n,), 256, **kwargs)
+    _prefix[(1,)](ids, start, m, triton.next_power_of_2(m), block, num_warps=8)
+    _scatter[(triton.cdiv(m, 512),)](ids, start, order, experts, m, block, 512)
+    return order, experts
+
+
 def grouped(x, ids, mix, weights, *, tile=None):
     gate, up, down = weights
     tokens, top = ids.shape
     pairs = tokens * top
     count = gate[0].shape[0]
     single = pairs <= 16
-    block, bn, bk, warps, stages = tile or tiles(pairs, count, x.shape[1], gate[0].shape[1])
+    prefill = (
+        tile is None
+        and 672 <= tokens <= 4096
+        and (count, top, x.shape[1], gate[0].shape[1]) == (256, 8, 4096, 2048)
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and ids.dtype in (torch.int32, torch.int64)
+        and ids.is_contiguous()
+        and mix.shape == ids.shape
+        and mix.dtype == torch.float32
+        and mix.is_contiguous()
+        and all(t.dtype == torch.uint8 for pair in weights for t in pair)
+        and x.is_cuda
+        and torch.cuda.get_device_capability(x.device) == (10, 3)
+    )
+    if prefill:
+        # Above 59 pairs per expert, padding costs less than decoding
+        # weights twice for experts spilling past their first 64 rows.
+        block = 128 if pairs > count * 59 else 64
+        bn, bk, warps, stages = 128, 64, 4, 3
+    else:
+        block, bn, bk, warps, stages = tile or tiles(pairs, count, x.shape[1], gate[0].shape[1])
     if single:
         order = experts = ids.flatten()
+    elif prefill:
+        order, experts = _align_prefill(ids, block)
     else:
         order, experts = align(ids, count, block)
 
@@ -85,7 +211,8 @@ def grouped(x, ids, mix, weights, *, tile=None):
         if width % bn or inputs.shape[1] % bk:
             raise ValueError("MiMo projection requires whole N and K tiles")
         out = torch.empty((pairs, width), device=x.device, dtype=x.dtype)
-        _project[(experts.numel(), width // bn)](
+        grid = (width // bn, experts.numel()) if prefill else (experts.numel(), width // bn)
+        _project[grid](
             inputs,
             packed,
             scales,
@@ -100,6 +227,7 @@ def grouped(x, ids, mix, weights, *, tile=None):
             scales.stride(0),
             routes,
             single,
+            prefill,
             block,
             bn,
             bk,
@@ -111,4 +239,8 @@ def grouped(x, ids, mix, weights, *, tile=None):
     gate_x = torch.nn.functional.silu(project(x, gate, top))
     gate_x.mul_(project(x, up, top))
     projected = project(gate_x, down, 1).view(tokens, top, -1)
+    if prefill:
+        result = torch.empty_like(x)
+        _combine[(tokens, x.shape[1] // 1024)](projected, mix, result, x.shape[1], top, 1024)
+        return result
     return (projected * mix[..., None]).sum(1).to(x.dtype)
