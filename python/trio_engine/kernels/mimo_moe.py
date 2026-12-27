@@ -84,6 +84,7 @@ def _project(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    BULK: tl.constexpr = False,
 ):
     group = tl.program_id(1) if PREFILL else tl.program_id(0)
     # The last experts start beyond 2 GiB in a release layer.
@@ -106,7 +107,9 @@ def _project(
     for base in range(0, K, BK):
         k = base + tl.arange(0, BK)
         x = tl.load(X + (pair[:, None] // TOP) * K + k[None, :], mask=valid[:, None], other=0.0)
-        if PREFILL:
+        if BULK:
+            w = W.load([expert.to(tl.int32), column * BN, base // 8]).reshape(BN, BK // 8)
+        elif PREFILL:
             b = base // 8 + tl.arange(0, BK // 8)
             w = tl.load(W.to(tl.pointer_type(tl.uint32)) + expert * (STRIDE // 4) + n[:, None] * (K // 8) + b[None, :])
         else:
@@ -226,9 +229,23 @@ def grouped(x, ids, mix, weights, *, tile=None):
             raise ValueError("MiMo projection requires whole N and K tiles")
         out = torch.empty((pairs, width), device=x.device, dtype=x.dtype)
         grid = (width // bn, experts.numel()) if prefill else (experts.numel(), width // bn)
+        # SM103 bulk transfers amortize descriptor setup on the deeper K tile.
+        bulk = (
+            prefill
+            and bk == 128
+            and packed.storage_offset() % 16 == 0
+            and packed.stride(1) == packed.shape[2]
+            and packed.stride(2) == 1
+            and packed.stride(0) % 16 == 0
+        )
+        matrix = packed
+        if bulk:
+            from triton.tools.tensor_descriptor import TensorDescriptor
+
+            matrix = TensorDescriptor.from_tensor(packed.view(torch.int32), [1, bn, bk // 8])
         _project[grid](
             inputs,
-            packed,
+            matrix,
             scales,
             order,
             experts,
@@ -245,6 +262,7 @@ def grouped(x, ids, mix, weights, *, tile=None):
             block,
             bn,
             bk,
+            BULK=bulk,
             num_warps=warps,
             num_stages=stages,
         )

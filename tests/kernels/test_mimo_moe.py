@@ -150,8 +150,8 @@ def test_mimo_prefill_scale_codes():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("block,depth", [(64, 128), (128, 64)])
-def test_mimo_prefill_nibble_order(block, depth):
+@pytest.mark.parametrize("block,depth,bulk", [(64, 128, True), (64, 128, False), (128, 64, False)])
+def test_mimo_prefill_nibble_order(block, depth, bulk):
     """Identity rows expose any permutation across byte, word and scale boundaries."""
     from trio_engine.kernels.mimo_moe import _project
     from trio_engine.kernels.reference import E2M1
@@ -159,7 +159,10 @@ def test_mimo_prefill_nibble_order(block, depth):
     if torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("SM103 prefill decode")
     gen = torch.Generator(device="cuda").manual_seed(1007)
-    packed = torch.randint(256, (128 * 64 + 4,), device="cuda", dtype=torch.uint8, generator=gen)[4:].view(128, 64)
+    offset = 16 if bulk else 4
+    packed = torch.randint(256, (128 * 64 + offset,), device="cuda", dtype=torch.uint8, generator=gen)[offset:].view(
+        128, 64
+    )
     scales = torch.randint(116, 133, (128, 4), device="cuda", dtype=torch.uint8, generator=gen)
     table = torch.tensor((*E2M1, *(-v for v in E2M1)), device="cuda")
     vals = table[torch.stack((packed & 15, packed >> 4), -1).long()]
@@ -168,6 +171,10 @@ def test_mimo_prefill_nibble_order(block, depth):
     order = torch.arange(128, device="cuda", dtype=torch.int32)
     experts = torch.zeros(128 // block, device="cuda", dtype=torch.int32)
     out = torch.empty_like(x)
+    if bulk:
+        from triton.tools.tensor_descriptor import TensorDescriptor
+
+        packed = TensorDescriptor.from_tensor(packed[None].view(torch.int32), [1, 128, 16])
     _project[(1, len(experts))](
         x,
         packed,
@@ -179,7 +186,7 @@ def test_mimo_prefill_nibble_order(block, depth):
         1,
         128,
         128,
-        packed.numel(),
+        128 * 64,
         scales.numel(),
         1,
         False,
@@ -187,6 +194,7 @@ def test_mimo_prefill_nibble_order(block, depth):
         block,
         128,
         depth,
+        BULK=bulk,
         num_warps=4,
         num_stages=3 if block == 64 else 4,
     )
