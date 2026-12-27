@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 from mimo_global_bench import compare, load_baseline, profile_cuda
 from mimo_global_bench import inputs as attention_inputs
+from mimo_moe_bench import load
 from mimo_prefill_bench import bench, inputs, layer, profile, replay, sample
 
 from trio_engine.kernels.mimo_attention import attention, prepare_qkv
@@ -53,8 +54,9 @@ def operator():
 
 
 @torch.inference_mode()
-def chain():
-    ops = {"previous": load_baseline(Path("original.py")), "candidate": attention}
+def chain(moe_baseline):
+    prior = load(moe_baseline) if moe_baseline else grouped
+    ops = {"previous": (load_baseline(Path("original.py")), prior), "candidate": (attention, grouped)}
     for seed in (831, 1729):
         torch.manual_seed(seed)
         weights = layer()
@@ -70,7 +72,7 @@ def chain():
             layers, tensors = sample(q, length)
             experts = inputs(q, False, weights)
             calls = {
-                name: partial(replay, layers, tensors, experts, prepare_qkv, fn, grouped) for name, fn in ops.items()
+                name: partial(replay, layers, tensors, experts, prepare_qkv, *kernels) for name, kernels in ops.items()
             }
             result = bench(calls, 17)
             if seed == 831 and q in (945, 928, 2486):
@@ -90,7 +92,9 @@ def chain():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chain", action="store_true")
-    if parser.parse_args().chain:
-        chain()
+    parser.add_argument("--moe-baseline", type=Path, help="also compare grouped experts in chain mode")
+    options = parser.parse_args()
+    if options.chain:
+        chain(options.moe_baseline)
     else:
         operator()

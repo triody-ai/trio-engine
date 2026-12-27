@@ -117,6 +117,9 @@ def _project(
     BK: tl.constexpr,
     DIRECT: tl.constexpr = False,
     BULK: tl.constexpr = False,
+    Up=None,
+    UpScale=None,
+    UpOut=None,
 ):
     group = tl.program_id(1) if PREFILL else tl.program_id(0)
     # The last experts start beyond 2 GiB in a release layer.
@@ -142,6 +145,8 @@ def _project(
                 acc = tl.zeros((BN, BM >> trim), tl.float32)
             else:
                 acc = tl.zeros((BM >> trim, BN), tl.float32)
+            if Up is not None:
+                up_acc = tl.zeros((BN, BM >> trim), tl.float32)
             for base in range(0, K, BK):
                 k = base + tl.arange(0, BK)
                 x = tl.load(X + (pair[:, None] // TOP) * K + k[None, :], mask=valid[:, None], other=0.0)
@@ -157,12 +162,18 @@ def _project(
                     w = tl.load(W + expert * STRIDE + n[:, None] * (K // 2) + b[None, :])
                 s = base // 32 + tl.arange(0, BK // 32)
                 scale = tl.load(Scale + expert * SCALE_STRIDE + n[:, None] * (K // 32) + s[None, :])
+                if Up is not None:
+                    second = Up.load([expert.to(tl.int32), column * BN, base // 8]).reshape(BN, BK // 8)
+                    codes = tl.load(UpScale + expert * SCALE_STRIDE + n[:, None] * (K // 32) + s[None, :])
+                    up_acc = tl.dot(_unpack(second, codes, BN, BK, DIRECT), tl.trans(x), up_acc)
                 if PREFILL:
                     acc = tl.dot(_unpack(w, scale, BN, BK, DIRECT), tl.trans(x), acc)
                 else:
                     acc = tl.dot_scaled(x, None, "bf16", tl.trans(w), scale, "e2m1", acc)
             if PREFILL:
                 acc = tl.trans(acc)
+            if Up is not None:
+                tl.store(UpOut + pair[:, None] * N + n[None, :], tl.trans(up_acc).to(tl.bfloat16), mask=valid[:, None])
             tl.store(Out + pair[:, None] * N + n[None, :], acc.to(tl.bfloat16), mask=valid[:, None])
 
 
@@ -266,7 +277,7 @@ def grouped(x, ids, mix, weights, *, tile=None):
     else:
         order, experts = align(ids, count, block)
 
-    def project(inputs, matrices, routes):
+    def project(inputs, matrices, routes, gate_up=False):
         packed, scales = matrices
         width = packed.shape[1]
         if width % bn or inputs.shape[1] % bk:
@@ -282,11 +293,27 @@ def grouped(x, ids, mix, weights, *, tile=None):
             and packed.stride(2) == 1
             and packed.stride(0) % 16 == 0
         )
+        up_matrix = up_scale = up_out = None
         matrix = packed
         if bulk:
             from triton.tools.tensor_descriptor import TensorDescriptor
 
             matrix = TensorDescriptor.from_tensor(packed.view(torch.int32), [1, bn, bk // 8])
+            # The gate and up projections read the same routed activations.
+            # Share each load only where both descriptors fit the measured tile.
+            if (
+                gate_up
+                and direct
+                and bk == 128
+                and up[0].data_ptr() % 16 == 0
+                and up[0].shape == packed.shape
+                and up[0].stride() == packed.stride()
+                and up[1].shape == scales.shape
+                and up[1].stride() == scales.stride()
+            ):
+                up_matrix = TensorDescriptor.from_tensor(up[0].view(torch.int32), [1, bn, bk // 8])
+                up_scale = up[1]
+                up_out = torch.empty_like(out)
         _project[grid](
             inputs,
             matrix,
@@ -308,13 +335,18 @@ def grouped(x, ids, mix, weights, *, tile=None):
             bk,
             DIRECT=direct,
             BULK=bulk,
+            Up=up_matrix,
+            UpScale=up_scale,
+            UpOut=up_out,
             num_warps=warps,
             num_stages=stages,
         )
-        return out
+        return (out, up_out) if gate_up else out
 
-    gate_x = torch.nn.functional.silu(project(x, gate, top))
-    gate_x.mul_(project(x, up, top))
+    gate_x, up_x = project(x, gate, top, gate_up=True)
+    gate_x = torch.nn.functional.silu(gate_x, inplace=up_x is not None)
+    gate_x.mul_(project(x, up, top) if up_x is None else up_x)
+    del up_x
     projected = project(gate_x, down, 1).view(tokens, top, -1)
     if prefill:
         result = torch.empty_like(x)

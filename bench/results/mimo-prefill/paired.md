@@ -45,7 +45,7 @@ These are frequency-weighted estimates over representative inputs, with the same
 
 ## Reproduce
 
-Run these commands from the checkout with this report. Each process starts cold and warms up before timing.
+Run these commands from revision `d125bbd`. Each process starts cold and warms up before timing.
 
 ```bash
 export PYTHONPATH="$PWD/python:$PWD/scripts"

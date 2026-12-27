@@ -1,7 +1,8 @@
-"""Replay three native MiMo revisions on identical synthetic inputs.
-The frozen operator files are exported by the commands in direct.md.
+"""Compare the original native operators, separate projections and the paired implementation.
+Export the frozen operators as shown in direct.md or shared.md.
 """
 
+import argparse
 import json
 from functools import partial
 from pathlib import Path
@@ -29,7 +30,13 @@ def capture_check(args, fn, prior):
 
 @torch.inference_mode()
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--previous-attention", type=Path, help="use a frozen implementation for the previous revision")
+    parser.add_argument("--controls", action="store_true", help="repeat just the two-way expert checks")
+    options = parser.parse_args()
+    path = options.previous_attention
     ops = dict(previous=load(Path("baseline.py")), candidate=grouped, original=load(Path("old_moe.py")))
+    prior_att = load_baseline(path) if path else attention
     frozen = (original, load_baseline(Path("old_att.py")), ops["original"])
     for seed in (831, 1729):
         torch.manual_seed(seed)
@@ -55,6 +62,14 @@ def main():
             (4097, False),
         ]:
             args = inputs(q, skew, weights)
+            if options.controls:
+                if q in (671, 945, 1686, 2048, 2049, 2486, 4096, 4097):
+                    checks = {k: ops[k] for k in ("previous", "candidate")}
+                    result = compare(checks, args, 41)
+                    assert result["max_row_l2"]["candidate"] == 0
+                    print(json.dumps(dict(result, seed=seed, skew=skew)), flush=True)
+                del args
+                continue
             result = compare(ops, args, 17)
             assert result["max_row_l2"]["candidate"] == 0
             result.update(seed=seed, skew=skew, gpu=torch.cuda.get_device_name(), torch=torch.__version__)
@@ -65,6 +80,8 @@ def main():
             print(json.dumps(result), flush=True)
             del args
         del weights
+    if options.controls:
+        return
     for seed in (831, 1729):
         torch.manual_seed(seed)
         weights = layer()
@@ -79,12 +96,11 @@ def main():
         ]:
             layers, tensors = sample(rows, length)
             experts = inputs(rows, False, weights)
-            calls = {
-                name: partial(replay, layers, tensors, experts, prepare_qkv, attention, fn)
-                for name, fn in ops.items()
-                if name != "original"
-            }
-            calls["original"] = partial(replay, layers, tensors, experts, *frozen)
+            calls = dict(
+                previous=partial(replay, layers, tensors, experts, prepare_qkv, prior_att, ops["previous"]),
+                candidate=partial(replay, layers, tensors, experts, prepare_qkv, attention, grouped),
+                original=partial(replay, layers, tensors, experts, *frozen),
+            )
             result = bench(calls, 17)
             if seed == 831 and rows in (945, 2486):
                 trace = sequence_profile(calls["candidate"])

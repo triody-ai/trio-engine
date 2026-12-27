@@ -46,8 +46,19 @@ def test_mimo_grouped(tokens):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("tokens, offset", [(928, 0), (2048, 0), (2049, 0), (2486, 0), (672, 1), (672, 4)])
-def test_mimo_grouped_full_stride(tokens, offset):
+@pytest.mark.parametrize(
+    "tokens, offset, separate",
+    [
+        (928, 0, False),
+        (2048, 0, False),
+        (2049, 0, False),
+        (2486, 0, False),
+        (672, 1, False),
+        (672, 4, False),
+        (672, 0, True),
+    ],
+)
+def test_mimo_grouped_full_stride(tokens, offset, separate):
     """Include the last expert in each sampled row of a full-size prefill."""
     from trio_engine.kernels.mimo_moe import grouped
     from trio_engine.kernels.reference import E2M1
@@ -67,6 +78,9 @@ def test_mimo_grouped_full_stride(tokens, offset):
         packed, scales = data[:, i].split([size // 2, size // 32], dim=1)
         scales.remainder_(4).add_(118)
         views.append((packed.view(256, n, k // 2), scales.view(256, n, k // 32)))
+    if separate:
+        # An independently allocated up projection has a different expert stride.
+        views[1] = tuple(t.contiguous() for t in views[1])
     x = torch.randn(tokens, 4096, device="cuda", dtype=torch.bfloat16)
     mix, ids = torch.rand(tokens, 256, device="cuda").topk(8, sorted=False)
     rows = [0, tokens // 2, tokens - 1]
