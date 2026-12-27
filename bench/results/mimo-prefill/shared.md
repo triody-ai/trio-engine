@@ -156,7 +156,7 @@ At 945 queries, all 256 experts were active in the regular sample. For each of 4
 
 All 70 CUDA tests passed, including a full-stride fallback when gate and up have separate allocations. The scratch values above cover the selected operator, not the model weights.
 
-Use the checkout containing this report, PyTorch 2.14.0+cu130 and Triton 3.8.0 on a B300. All inputs are synthetic.
+Use revision `06d5c43`, PyTorch 2.14.0+cu130 and Triton 3.8.0 on a B300. All inputs are synthetic.
 
 ```bash
 export PYTHONPATH="$PWD/python:$PWD/scripts"

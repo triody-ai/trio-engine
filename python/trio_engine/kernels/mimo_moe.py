@@ -163,8 +163,8 @@ def _project(
                 s = base // 32 + tl.arange(0, BK // 32)
                 scale = tl.load(Scale + expert * SCALE_STRIDE + n[:, None] * (K // 32) + s[None, :])
                 if Up is not None:
-                    second = Up.load([expert.to(tl.int32), column * BN, base // 8]).reshape(BN, BK // 8)
                     codes = tl.load(UpScale + expert * SCALE_STRIDE + n[:, None] * (K // 32) + s[None, :])
+                    second = Up.load([expert.to(tl.int32), column * BN, base // 8]).reshape(BN, BK // 8)
                     up_acc = tl.dot(_unpack(second, codes, BN, BK, DIRECT), tl.trans(x), up_acc)
                 if PREFILL:
                     acc = tl.dot(_unpack(w, scale, BN, BK, DIRECT), tl.trans(x), acc)
@@ -265,11 +265,11 @@ def grouped(x, ids, mix, weights, *, tile=None):
         # expert costs more than padding. Keep shared memory bounded
         # by halving the K tile for the larger accumulator.
         if pairs > count * 64:
-            block, bn, bk, warps, stages = 128, 128, 64, 4, 4
+            block, columns, bk, warps, stages = 128, 128, 64, 4, 4
         else:
-            block, bn, bk, warps, stages = 64, 128, 128, 4, 3
+            block, columns, bk, warps, stages = 64, 128, 128, 4, 3
     else:
-        block, bn, bk, warps, stages = tile or tiles(pairs, count, x.shape[1], gate[0].shape[1])
+        block, columns, bk, warps, stages = tile or tiles(pairs, count, x.shape[1], gate[0].shape[1])
     if single:
         order = experts = ids.flatten()
     elif prefill:
@@ -280,10 +280,6 @@ def grouped(x, ids, mix, weights, *, tile=None):
     def project(inputs, matrices, routes, gate_up=False):
         packed, scales = matrices
         width = packed.shape[1]
-        if width % bn or inputs.shape[1] % bk:
-            raise ValueError("MiMo projection requires whole N and K tiles")
-        out = torch.empty((pairs, width), device=x.device, dtype=x.dtype)
-        grid = (width // bn, experts.numel()) if prefill else (experts.numel(), width // bn)
         # Direct unpack also pays for bulk transfers on the smaller K tile.
         bulk = (
             prefill
@@ -293,6 +289,13 @@ def grouped(x, ids, mix, weights, *, tile=None):
             and packed.stride(2) == 1
             and packed.stride(0) % 16 == 0
         )
+        # Use a broader output tile for the down projection to reuse
+        # each loaded activation across twice as many output columns.
+        bn = 256 if bulk and direct and routes == 1 and bk == 128 and width == 4096 else columns
+        if width % bn or inputs.shape[1] % bk:
+            raise ValueError("MiMo projection requires whole N and K tiles")
+        out = torch.empty((pairs, width), device=x.device, dtype=x.dtype)
+        grid = (width // bn, experts.numel()) if prefill else (experts.numel(), width // bn)
         up_matrix = up_scale = up_out = None
         matrix = packed
         if bulk:

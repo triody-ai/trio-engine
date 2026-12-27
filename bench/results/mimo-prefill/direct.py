@@ -33,10 +33,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--previous-attention", type=Path, help="use a frozen implementation for the previous revision")
     parser.add_argument("--controls", action="store_true", help="repeat just the two-way expert checks")
+    parser.add_argument("--round-start", action="store_true", help="time the round start as a fourth chain baseline")
     options = parser.parse_args()
     path = options.previous_attention
     ops = dict(previous=load(Path("baseline.py")), candidate=grouped, original=load(Path("old_moe.py")))
     prior_att = load_baseline(path) if path else attention
+    if options.round_start:
+        start = (prepare_qkv, load_baseline(Path("original.py")), load(Path("earlier.py")))
     frozen = (original, load_baseline(Path("old_att.py")), ops["original"])
     for seed in (831, 1729):
         torch.manual_seed(seed)
@@ -101,6 +104,8 @@ def main():
                 candidate=partial(replay, layers, tensors, experts, prepare_qkv, attention, grouped),
                 original=partial(replay, layers, tensors, experts, *frozen),
             )
+            if options.round_start:
+                calls["start"] = partial(replay, layers, tensors, experts, *start)
             result = bench(calls, 17)
             if seed == 831 and rows in (945, 2486):
                 trace = sequence_profile(calls["candidate"])
