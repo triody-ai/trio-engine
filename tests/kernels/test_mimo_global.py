@@ -8,41 +8,68 @@ import torch
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("page", [4, 32])
-@pytest.mark.parametrize("sizes", [[(1, 73)], [(257, 257)], [(257, 521), (33, 133), (8, 512)], [(256, 1087)]])
-def test_global(page, sizes):
+@pytest.mark.parametrize(
+    "sizes,window,bias",
+    [
+        ([(1, 73), (1, 8195)], 0, False),
+        ([(257, 257)], 0, False),
+        ([(257, 521), (33, 133), (8, 512)], 0, False),
+        ([(256, 1087)], 0, False),
+        ([(257, 32771)], 0, False),
+        ([(255, 2047)], 0, False),
+        ([(256, 985)], 0, True),
+        ([(1, 512)], 128, True),
+        ([(257, 671), (1, 513)], 128, True),
+    ],
+)
+def test_paged_attention(page, sizes, window, bias):
     from trio_engine.kernels.mimo_attention import attention
 
     g = torch.Generator(device="cuda").manual_seed(8)
+    groups = 8 if window else 4
+    sink = torch.linspace(-12, 12, 64, device="cuda") if bias else None
     positions = sum(q for q, _ in sizes)
     ppc = 3 if page == 4 else 1
     width = max((length + page - 1) // page for _, length in sizes)
     chunks = (width * len(sizes) + ppc - 1) // ppc
     table = torch.randperm(chunks * ppc, device="cuda", dtype=torch.int32, generator=g)[: width * len(sizes)]
     table = table.view(len(sizes), width)
-    layer = torch.randn((chunks, ppc, page, 1536), device="cuda", dtype=torch.bfloat16, generator=g)[..., 128:1408]
-    q = torch.randn((positions, 64 * 192 + 1280), device="cuda", dtype=layer.dtype, generator=g)[:, : 64 * 192]
+    layer = torch.randn((chunks, ppc + 1, page, 256 + 320 * groups), device="cuda", dtype=torch.bfloat16, generator=g)[
+        :, :ppc, :, 128:-128
+    ]
+    q = torch.randn((positions, 64 * 192 + 320 * groups), device="cuda", dtype=layer.dtype, generator=g)[:, : 64 * 192]
     q = q.view(positions, 64, 192)
     offsets, expected = [0], []
     for i, (count, length) in enumerate(sizes):
         pages = table[i].long()
         kv = layer[pages // ppc, pages % ppc].flatten(0, 1)[:length].float()
-        k = kv[:, :768].view(length, 4, 192)
-        v = kv[:, 768:].view(length, 4, 128)
-        query = q[offsets[-1] : offsets[-1] + count].float().view(count, 4, 16, 192)
+        k = kv[:, : groups * 192].view(length, groups, 192)
+        v = kv[:, groups * 192 :].view(length, groups, 128)
+        query = q[offsets[-1] : offsets[-1] + count].float().view(count, groups, 64 // groups, 192)
         logits = torch.einsum("tghd,ngd->tghn", query, k) / (192**0.5)
         end = length - count + torch.arange(count, device=q.device)
-        mask = torch.arange(length, device=q.device)[None] > end[:, None]
-        prob = logits.masked_fill(mask[:, None, None], -torch.inf).softmax(-1)
+        age = end[:, None] - torch.arange(length, device=q.device)
+        mask = age < 0
+        if window:
+            mask |= age >= window
+        logits.masked_fill_(mask[:, None, None], -torch.inf)
+        if sink is not None:
+            logits = torch.cat([logits, sink.view(1, groups, -1, 1).expand(count, -1, -1, -1)], -1)
+        prob = logits.softmax(-1)[..., :length]
         expected.append(torch.einsum("tghn,ngd->tghd", prob, v).flatten(1))
         offsets.append(offsets[-1] + count)
-    spec = SimpleNamespace(heads=64, groups=4, window=0)
+    spec = SimpleNamespace(heads=64, groups=groups, window=window)
     batch = SimpleNamespace(
         cu_seqlens_q=torch.tensor(offsets, device=q.device, dtype=torch.int32),
         seq_lens=torch.tensor([n for _, n in sizes], device=q.device, dtype=torch.int32),
         block_tables=table,
         max_seqlen_q=max(t for t, _ in sizes),
     )
-    actual = attention(q, layer, spec, batch, None)
+    actual = attention(q, layer, spec, batch, sink)
     ref = torch.cat(expected)
     assert actual.dtype == q.dtype
-    assert ((actual.float() - ref).norm(dim=1) / ref.norm(dim=1)).max().item() < 0.02
+    diff = actual.float() - ref
+    row_error = diff.norm(dim=1) / ref.norm(dim=1).clamp_min(1e-8)
+    head_error = diff.view(-1, 64, 128).norm(dim=-1) / ref.view(-1, 64, 128).norm(dim=-1).clamp_min(1e-8)
+    assert row_error.max().item() < 0.02
+    assert head_error.max().item() < 0.02

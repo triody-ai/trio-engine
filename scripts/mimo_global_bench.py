@@ -53,15 +53,17 @@ def compare(variants, args, length, runs):
     indices = sorted({0, len(q) // 2, len(q) - 1})
     ref = reference(q, layer, length, batch.block_tables, indices)
     times = {key: [] for key in variants}
-    errors = {}
+    errors, per_head = {}, {}
     for key, fn in variants.items():
         out = fn(*args)
         if out.shape != (len(q), 8192) or out.dtype != q.dtype or not torch.isfinite(out).all():
             raise ValueError(f"invalid output in {key}")
-        error = (out[indices].float() - ref).norm(dim=-1) / ref.norm(dim=-1).clamp_min(1e-8)
-        errors[key] = error.max().item()
-        if not errors[key] < 0.02:
-            raise ValueError(f"wrong result in {key}: {errors[key]}")
+        diff = out[indices].float() - ref
+        errors[key] = (diff.norm(dim=-1) / ref.norm(dim=-1).clamp_min(1e-8)).max().item()
+        heads = diff.view(-1, 64, 128).norm(dim=-1) / ref.view(-1, 64, 128).norm(dim=-1).clamp_min(1e-8)
+        per_head[key] = heads.max().item()
+        if not (errors[key] < 0.02 and per_head[key] < 0.02):
+            raise ValueError(f"wrong result in {key}: row {errors[key]} head {per_head[key]}")
         fn(*args)
     for i in range(runs):
         for name in variants if i % 2 else reversed(variants):
@@ -80,9 +82,29 @@ def compare(variants, args, length, runs):
         checked_rows=indices,
         failures=0,
         max_relative_l2=errors,
+        max_per_head_relative_l2=per_head,
         median_ms={k: statistics.median(v) for k, v in times.items()},
         ms=times,
     )
+
+
+def profile_cuda(fn, args):
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.cuda.synchronize()
+    start = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    out = fn(*args)
+    torch.cuda.synchronize()
+    scratch = torch.cuda.max_memory_allocated() - start - out.numel() * out.element_size()
+    del out
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as trace:
+        fn(*args)
+        torch.cuda.synchronize()
+    kernels = [(e.name, e.device_time_total) for e in trace.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    if not kernels:
+        raise RuntimeError("no CUDA activities reported")
+    return dict(scratch_bytes=scratch, kernels_us=kernels)
 
 
 def load_baseline(path):
@@ -99,6 +121,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--baseline", type=Path, help="previous mimo_attention.py from the same repository")
     p.add_argument("--compact", action="store_true", help="test one layer without the 48-layer stride")
+    p.add_argument("--profile", action="store_true", help="trace CUDA kernels separately from the timed runs")
     p.add_argument("--runs", type=int, default=11)
     p.add_argument("--seed", type=int, default=91)
     opt = p.parse_args()
@@ -109,7 +132,10 @@ def main():
     print(json.dumps(dict(gpu=torch.cuda.get_device_name(), torch=torch.__version__, seed=opt.seed, page=PAGE)))
     for length, rows in [(4291, 672), (49152, 928), (163840, 928), (180177, 957)]:
         args = inputs(length, rows, opt.seed, not opt.compact)
-        print(json.dumps(compare(variants, args, length, opt.runs)), flush=True)
+        result = compare(variants, args, length, opt.runs)
+        if opt.profile:
+            result["profiles"] = {k: profile_cuda(fn, args) for k, fn in variants.items()}
+        print(json.dumps(result), flush=True)
         del args
 
 

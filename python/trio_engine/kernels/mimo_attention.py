@@ -38,6 +38,10 @@ def _paged(
     pid = tl.program_id(0)
     b, tile = pid // tiles, pid % tiles
     h, split = tl.program_id(1), tl.program_id(2)
+    if M == 128 and SPLITS > 1:
+        # Launch adjacent splits of a query tile together on long prefixes.
+        work = split * tiles + tile
+        tile, split = work // SPLITS, work % SPLITS
     start = tl.load(CU + b)
     count = tl.load(CU + b + 1) - start
     if tile * M >= count * GROUP:
@@ -71,35 +75,59 @@ def _paged(
         first = tl.maximum(0, length - count + tile * M // GROUP + 1 - WINDOW)
     else:
         first = 0
-    for i in range(first, end, N):
-        idx = i + tl.arange(0, N)
-        keep = idx < end
-        page = tl.load(TABLE + b * table_stride + idx // TPP, mask=keep, other=0)
-        base = (page // PPC).to(tl.int64) * chunk_stride
-        base += (page % PPC) * page_stride + (idx % TPP) * token_stride
-        key = KV + base + h * 192
-        k0 = tl.load(key[:, None] + d[None, :], mask=keep[:, None], other=0.0)
-        k1 = tl.load(key[:, None] + 128 + tail[None, :], mask=keep[:, None], other=0.0)
-        score = tl.dot(q0, tl.trans(k0))
-        score = tl.dot(q1, tl.trans(k1), score) * 0.07216878364870322
-        visible = (idx[None, :] <= pos[:, None]) & keep[None, :] & valid[:, None]
-        if WINDOW:
-            visible &= idx[None, :] > pos[:, None] - WINDOW
-        score = tl.where(visible, score, -float("inf"))
-        new_peak = tl.maximum(peak, tl.max(score, 1))
-        ref = tl.where(new_peak == -float("inf"), 0.0, new_peak)
-        factor = tl.exp(peak - ref)
-        p = tl.exp(score - ref[:, None])
-        denom = denom * factor + tl.sum(p, 1)
-        value = KV + base + tl.num_programs(1) * 192 + h * 128
-        v = tl.load(value[:, None] + d[None, :], mask=keep[:, None], other=0.0)
-        acc = tl.dot(p.to(v.dtype), v, acc * factor[:, None])
-        peak = new_peak
+    GLOBAL_PREFILL: tl.constexpr = M == 128 and not WINDOW and not BIAS and Q.dtype.element_ty == tl.bfloat16
+    SCALE: tl.constexpr = 0.07216878364870322
+    LOG2_SCALE: tl.constexpr = SCALE * 1.4426950408889634
+    # Every key through the first query's position is visible to the whole tile.
+    if GLOBAL_PREFILL:
+        boundary = (length - count + tile * M // GROUP + 1) // N * N
+        stop = tl.maximum(first, tl.minimum(end, boundary))
+    else:
+        stop = first
+    for phase in tl.static_range(0 if GLOBAL_PREFILL else 1, 2):
+        masked = phase == 1
+        lo = stop if masked else first
+        hi = end if masked else stop
+        for i in range(lo, hi, N):
+            idx = i + tl.arange(0, N)
+            keep = idx < end if masked else tl.full((N,), True, tl.int1)
+            page = tl.load(TABLE + b * table_stride + idx // TPP, mask=keep, other=0)
+            base = (page // PPC).to(tl.int64) * chunk_stride
+            base += (page % PPC) * page_stride + (idx % TPP) * token_stride
+            key = KV + base + h * 192
+            k0 = tl.load(key[:, None] + d[None, :], mask=keep[:, None], other=0.0)
+            k1 = tl.load(key[:, None] + 128 + tail[None, :], mask=keep[:, None], other=0.0)
+            score = tl.dot(q0, tl.trans(k0))
+            score = tl.dot(q1, tl.trans(k1), score)
+            if not GLOBAL_PREFILL:
+                score *= SCALE
+            if masked:
+                visible = (idx[None, :] <= pos[:, None]) & keep[None, :] & valid[:, None]
+                if WINDOW:
+                    visible &= idx[None, :] > pos[:, None] - WINDOW
+                score = tl.where(visible, score, -float("inf"))
+            new_peak = tl.maximum(peak, tl.max(score, 1))
+            ref = tl.where(new_peak == -float("inf"), 0.0, new_peak)
+            if GLOBAL_PREFILL:
+                factor = tl.exp2((peak - ref) * LOG2_SCALE)
+                p = tl.exp2(score * LOG2_SCALE - ref[:, None] * LOG2_SCALE)
+            else:
+                factor = tl.exp(peak - ref)
+                p = tl.exp(score - ref[:, None])
+            denom = denom * factor + tl.sum(p, 1)
+            value = KV + base + tl.num_programs(1) * 192 + h * 128
+            v = tl.load(value[:, None] + d[None, :], mask=keep[:, None], other=0.0)
+            acc = tl.dot(p.to(v.dtype), v, acc * factor[:, None])
+            peak = new_peak
     norm = tl.where(denom > 0.0, denom, 1.0)
     result = acc / norm[:, None]
     if SPLITS > 1:
-        offset = ((b * tl.num_programs(1) + h) * SPLITS + split) * M + r
-        tl.store(LSE + offset, tl.where(denom > 0.0, peak + tl.log(norm), -float("inf")))
+        if GLOBAL_PREFILL:
+            offset = (((start + loc) * tl.num_programs(1) + h) * SPLITS + split) * GROUP + r % GROUP
+            peak *= SCALE
+        else:
+            offset = ((b * tl.num_programs(1) + h) * SPLITS + split) * M + r
+        tl.store(LSE + offset, tl.where(denom > 0.0, peak + tl.log(norm), -float("inf")), mask=valid)
     else:
         offset = (start + loc) * (tl.num_programs(1) * GROUP) + head
     tl.store(O + offset[:, None] * 128 + d[None, :], result, mask=valid[:, None])
@@ -111,19 +139,21 @@ def attention(q, layer, spec, batch, sink):
     decode = batch.max_seqlen_q == 1 and len(q) == n
     splits = 32 if decode and not spec.window and sink is None else 1
     m, keys, warps, stages = (16 if decode else 64), 64, 4, 2
-    # Global prefill streams the whole prefix per tile. Amortize each KV
-    # load over eight queries per grouped head at desktop-sized cuts.
     if not decode and not spec.window and torch.cuda.get_device_capability(q.device)[0] == 10:
         if batch.max_seqlen_q >= 256:
             m, keys, warps, stages = 128, 128, 8, 3
+            # Four FP32 partials cost 129 MiB at 1024 queries. Short prefixes
+            # rarely cover the extra reduction, so use the host-side table width.
+            capacity = batch.block_tables.shape[1] * layer.shape[2]
+            if n == 1 and len(q) <= 1024 and capacity >= 32768 and sink is None and q.dtype == torch.bfloat16:
+                splits = 4
         else:
             keys, stages = 128, 3
     tiles = triton.cdiv(batch.max_seqlen_q * group, m)
     out = q.new_empty((len(q), spec.heads, 128))
     values, lse = out, out
     if splits > 1:
-        # The full-attention layout is exactly one group of 16 per split.
-        count = n * spec.groups * splits * m
+        count = len(q) * spec.heads * splits
         values = torch.empty((count, 128), device=q.device, dtype=torch.float32)
         lse = torch.empty(count, device=q.device, dtype=torch.float32)
     _paged[(n * tiles, spec.groups, splits)](
@@ -153,15 +183,16 @@ def attention(q, layer, spec, batch, sink):
         num_stages=stages,
     )
     if splits > 1:
-        _decode_merge[(n, spec.groups)](
+        rows = batch.cu_seqlens_q if decode else torch.arange(len(q), device=q.device, dtype=torch.int32)
+        _decode_merge[(len(q), spec.groups)](
             values,
             lse,
             out,
-            batch.cu_seqlens_q,
+            rows,
             out.stride(0),
             out.stride(1),
             G=group,
-            GP=m,
+            GP=group,
             D=128,
             S=splits,
             num_warps=4,
