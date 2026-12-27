@@ -23,13 +23,21 @@ import torch
     ],
 )
 def test_paged_attention(page, sizes, window, bias):
+    _check_attention(page, 3 if page == 4 else 1, sizes, window, bias)
+
+
+@pytest.mark.gpu
+def test_multipage_chunks():
+    _check_attention(32, 3, [(257, 32771)], 0, False)
+
+
+def _check_attention(page, ppc, sizes, window, bias):
     from trio_engine.kernels.mimo_attention import attention
 
     g = torch.Generator(device="cuda").manual_seed(8)
     groups = 8 if window else 4
     sink = torch.linspace(-12, 12, 64, device="cuda") if bias else None
     positions = sum(q for q, _ in sizes)
-    ppc = 3 if page == 4 else 1
     width = max((length + page - 1) // page for _, length in sizes)
     chunks = (width * len(sizes) + ppc - 1) // ppc
     table = torch.randperm(chunks * ppc, device="cuda", dtype=torch.int32, generator=g)[: width * len(sizes)]

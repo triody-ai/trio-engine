@@ -20,9 +20,9 @@ def _paged(
     TABLE,
     SINK,
     q_stride,
-    chunk_stride,
-    page_stride,
-    token_stride,
+    chunk_stride: tl.constexpr,
+    page_stride: tl.constexpr,
+    token_stride: tl.constexpr,
     table_stride,
     tiles,
     PPC: tl.constexpr,
@@ -88,12 +88,21 @@ def _paged(
         masked = phase == 1
         lo = stop if masked else first
         hi = end if masked else stop
-        for i in range(lo, hi, N):
+        # The masked prefill tail has at most two tiles. Pipeline the full
+        # prefix only and preserve the launch defaults on other paths.
+        for i in tl.range(lo, hi, N, num_stages=(3 - 2 * phase) if GLOBAL_PREFILL else None):
             idx = i + tl.arange(0, N)
             keep = idx < end if masked else tl.full((N,), True, tl.int1)
-            page = tl.load(TABLE + b * table_stride + idx // TPP, mask=keep, other=0)
-            base = (page // PPC).to(tl.int64) * chunk_stride
-            base += (page % PPC) * page_stride + (idx % TPP) * token_stride
+            if not masked and TPP == 32:
+                # All rows can see these complete pages. Interleave them at
+                # the same token offset for both K and V, and keep the tail in order.
+                pages = tl.load(TABLE + b * table_stride + i // TPP + tl.arange(0, N // TPP))
+                pagebase = (pages // PPC).to(tl.int64) * chunk_stride + (pages % PPC) * page_stride
+                base = tl.reshape(pagebase[None, :] + tl.arange(0, TPP)[:, None] * token_stride, (N,))
+            else:
+                page = tl.load(TABLE + b * table_stride + idx // TPP, mask=keep, other=0)
+                base = (page // PPC).to(tl.int64) * chunk_stride
+                base += (page % PPC) * page_stride + (idx % TPP) * token_stride
             key = KV + base + h * 192
             k0 = tl.load(key[:, None] + d[None, :], mask=keep[:, None], other=0.0)
             k1 = tl.load(key[:, None] + 128 + tail[None, :], mask=keep[:, None], other=0.0)
