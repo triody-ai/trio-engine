@@ -2,7 +2,7 @@
 
 At 945 queries and 32,499 positions, the selected operations across 48 layers dropped from 120.9 to 81.3 ms. The largest gain came from decoding packed expert weights during matrix multiplication. At 2,486 queries and 171,168 positions, dense global attention still dominates and the gain shrinks to 1.10×.
 
-A [follow-up on bulk transfers](bulk.md) measures a further improvement to aligned expert loads.
+The [bulk transfer pass](bulk.md) improved aligned expert loads. The [direct conversion pass](direct.md) compares original and current timings on the same inputs.
 
 ## Workload and scope
 

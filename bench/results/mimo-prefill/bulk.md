@@ -54,7 +54,7 @@ The three additional single-container B300 runs cost an estimated $0.922965 usin
 
 ## Reproduce
 
-Use the checkout that includes this report. The sequence calls all three versions in alternating order for each measurement. The individual timing includes ordinary eager setup and returns the mixed output.
+Use commit `38073f0` for this pass. The sequence calls all three versions in alternating order for each measurement. The individual timing includes ordinary eager setup and returns the mixed output.
 
 ```bash
 export PYTHONPATH=python:scripts
