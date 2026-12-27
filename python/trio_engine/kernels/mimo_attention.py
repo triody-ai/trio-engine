@@ -246,3 +246,76 @@ def attention(q, layer, spec, batch, sink):
                 num_warps=4,
             )
     return out.flatten(1)
+
+
+@triton.jit
+def _prepare(
+    QKV,
+    KV,
+    SLOTS,
+    COS,
+    SIN,
+    row_stride,
+    chunk_stride: tl.constexpr,
+    page_stride: tl.constexpr,
+    token_stride: tl.constexpr,
+    G: tl.constexpr,
+):
+    t = tl.program_id(0)
+    h = tl.program_id(1) * 4 + tl.arange(0, 4)
+    qh = tl.program_id(1) * (64 // G * 4) + tl.arange(0, 64 // G * 4)
+    x = QKV + t * row_stride
+    d = tl.arange(0, 32)
+    c = tl.load(COS + t * 32 + d)
+    s = tl.load(SIN + t * 32 + d)
+    # Match the native rotary kernel projection rounding, including FMA order.
+    q = x + qh[:, None] * 192 + d[None, :]
+    q1 = tl.load(q).to(tl.float32)
+    q2 = tl.load(q + 32).to(tl.float32)
+    tl.store(q, tl.fma(q1, c[None, :], -q2 * s[None, :]))
+    tl.store(q + 32, tl.fma(q2, c[None, :], q1 * s[None, :]))
+    chunk = tl.load(SLOTS + t * 3).to(tl.int64)
+    page = tl.load(SLOTS + t * 3 + 1).to(tl.int64)
+    token = tl.load(SLOTS + t * 3 + 2).to(tl.int64)
+    # K and V are consumed only through this cache. Skip a write back into QKV.
+    dest = KV + chunk * chunk_stride + page * page_stride + token * token_stride
+    kd = h[:, None] * 192 + d[None, :]
+    k = x + 12288
+    k1 = tl.load(k + kd).to(tl.float32)
+    k2 = tl.load(k + kd + 32).to(tl.float32)
+    tl.store(dest + kd, tl.fma(k1, c[None, :], -k2 * s[None, :]))
+    tl.store(dest + kd + 32, tl.fma(k2, c[None, :], k1 * s[None, :]))
+    tail = h[:, None] * 192 + 64 + tl.arange(0, 128)[None, :]
+    tl.store(dest + tail, tl.load(k + tail))
+    vd = G * 192 + h[:, None] * 128 + tl.arange(0, 128)[None, :]
+    tl.store(dest + vd, tl.load(k + vd).to(tl.float32) * 0.707)
+
+
+def prepare_qkv(qkv, layer, slots, cos, sin):
+    """Return rotated Q in place and write rotated K and V × 0.707 to distinct, valid MiMo cache slots.
+
+    The packed projection is temporary. The Q view shares its storage and
+    the original K/V slice stays untouched. Slots contain (chunk, page, token).
+    """
+    n = len(qkv)
+    if layer.ndim != 4 or layer.shape[-1] not in (1280, 2560) or layer.stride(-1) != 1:
+        raise ValueError("expected a paged MiMo layer with four or eight KV heads")
+    if (
+        qkv.shape != (n, 12288 + layer.shape[-1])
+        or qkv.stride(1) != 1
+        or slots.shape != (n, 3)
+        or slots.dtype not in (torch.int32, torch.int64)
+        or cos.shape != (n, 32)
+        or sin.shape != cos.shape
+        or qkv.dtype != torch.bfloat16
+        or layer.dtype != qkv.dtype
+        or cos.dtype != torch.float32
+        or sin.dtype != cos.dtype
+        or not all(t.is_contiguous() for t in (slots, cos, sin))
+        or not all(t.device == qkv.device for t in (layer, slots, cos, sin))
+    ):
+        raise ValueError("expected a BF16 MiMo projection, slot triples and contiguous FP32 rotary angles")
+    g = layer.shape[-1] // 320
+    if n:
+        _prepare[(n, g // 4)](qkv, layer, slots, cos, sin, qkv.stride(0), *layer.stride()[:3], g, num_warps=2)
+    return qkv[:, :12288].view(n, 64, 192)

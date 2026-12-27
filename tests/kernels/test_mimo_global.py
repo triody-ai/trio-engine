@@ -90,3 +90,53 @@ def _check_attention(page, ppc, sizes, window, bias):
     head_error = diff.view(-1, 64, 128).norm(dim=-1) / ref.view(-1, 64, 128).norm(dim=-1).clamp_min(1e-8)
     assert row_error.max().item() < 0.02
     assert head_error.max().item() < 0.02
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("groups", [4, 8])
+@pytest.mark.parametrize("rows,ppc,page", [(1, 1, 4), (35, 3, 32), (945, 1, 32)])
+def test_mimo_prepare_qkv(groups, rows, ppc, page):
+    from trio_engine.kernels.mimo_attention import prepare_qkv
+    from trio_engine.kernels.paged import rope
+
+    rng = torch.Generator(device="cuda").manual_seed(1327)
+
+    def noise(*shape):
+        return torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=rng)
+
+    # Padded rows, chunk boundaries and shuffled cache slots. Compare the entire
+    # backing allocation to catch writes to neighbouring layers or unused slots.
+    width = 320 * groups
+    chunks = rows // (ppc * page) + 2
+    arena = noise(chunks, ppc, page, 128 + width)
+    expected = arena.clone()
+    layer = arena[..., 64:-64]
+    ids = torch.randperm(chunks * ppc * page, generator=rng, device="cuda")[:rows]
+    slots = torch.stack([ids // (ppc * page), ids // page % ppc, ids % page], 1)
+    if ppc > 1:
+        slots = slots.int()
+    angles = torch.randn(rows, 32, generator=rng, device="cuda")
+    cos, sin = angles.cos(), angles.sin()
+    proj = noise(rows, 12288 + width + 128)[:, 64:-64]
+    q, k, v = proj.clone().split((12288, groups * 192, groups * 128), -1)
+    q = q.view(rows, 64, 192)
+    k = k.view(rows, groups, 192)
+    rope(q[..., :64], k[..., :64], cos, sin)
+    expected[..., 64:-64][slots.unbind(1)] = torch.cat([k.flatten(1), v * 0.707], -1)
+    before = proj[:, :12288].view(rows, 64, 192).clone()
+    raw = proj[:, 12288:].clone()
+    actual = prepare_qkv(proj, layer, slots, cos, sin)
+    assert torch.equal(actual, q)
+    assert torch.equal(arena, expected)
+    assert torch.equal(proj[:, 12288:], raw)
+
+    def rotated(t):
+        x, y = t[..., :64].float().chunk(2, -1)
+        c, s = cos[:, None], sin[:, None]
+        return torch.cat([x * c - y * s, y * c + x * s, t[..., 64:].float()], -1)
+
+    # Independent FP32 reference before BF16 rounding.
+    orig = raw[:, : 192 * groups].view(rows, groups, 192)
+    stored = layer[slots.unbind(1)][:, : 192 * groups].view(rows, groups, 192)
+    torch.testing.assert_close(stored.float(), rotated(orig), rtol=0.004, atol=2e-6)
+    torch.testing.assert_close(actual.float(), rotated(before), rtol=0.004, atol=2e-6)
