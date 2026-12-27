@@ -1,6 +1,6 @@
 # MiMo global prefill on one B300
 
-This first pass records commit `493c3fc`. See the [second pass](second-pass.md) for the current kernel, its profiles and replay commands.
+This first pass records commit `493c3fc`. The [second pass](second-pass.md) improves page access. The [third pass](third-pass.md) schedules longer prefills and includes the latest profiles and replay commands.
 
 ## Scope
 
