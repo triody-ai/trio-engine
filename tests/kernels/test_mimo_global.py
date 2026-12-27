@@ -31,6 +31,12 @@ def test_multipage_chunks():
     _check_attention(32, 3, [(257, 32771)], 0, False)
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("count", [1024, 1025, 1365, 1366, 1912, 2486, 4096, 4097])
+def test_long_prefill(count):
+    _check_attention(32, 3, [(count, 32771)], 0, False)
+
+
 def _check_attention(page, ppc, sizes, window, bias):
     from trio_engine.kernels.mimo_attention import attention
 
@@ -54,17 +60,20 @@ def _check_attention(page, ppc, sizes, window, bias):
         k = kv[:, : groups * 192].view(length, groups, 192)
         v = kv[:, groups * 192 :].view(length, groups, 128)
         query = q[offsets[-1] : offsets[-1] + count].float().view(count, groups, 64 // groups, 192)
-        logits = torch.einsum("tghd,ngd->tghn", query, k) / (192**0.5)
-        end = length - count + torch.arange(count, device=q.device)
-        age = end[:, None] - torch.arange(length, device=q.device)
-        mask = age < 0
-        if window:
-            mask |= age >= window
-        logits.masked_fill_(mask[:, None, None], -torch.inf)
-        if sink is not None:
-            logits = torch.cat([logits, sink.view(1, groups, -1, 1).expand(count, -1, -1, -1)], -1)
-        prob = logits.softmax(-1)[..., :length]
-        expected.append(torch.einsum("tghn,ngd->tghd", prob, v).flatten(1))
+        # Bound the FP32 score matrix even when a query spans several launches.
+        for first in range(0, count, 64):
+            block = query[first : first + 64]
+            logits = torch.einsum("tghd,ngd->tghn", block, k) / (192**0.5)
+            end = length - count + torch.arange(first, first + len(block), device=q.device)
+            age = end[:, None] - torch.arange(length, device=q.device)
+            mask = age < 0
+            if window:
+                mask |= age >= window
+            logits.masked_fill_(mask[:, None, None], -torch.inf)
+            if sink is not None:
+                logits = torch.cat([logits, sink.view(1, groups, -1, 1).expand(len(block), -1, -1, -1)], -1)
+            prob = logits.softmax(-1)[..., :length]
+            expected.append(torch.einsum("tghn,ngd->tghd", prob, v).flatten(1))
         offsets.append(offsets[-1] + count)
     spec = SimpleNamespace(heads=64, groups=groups, window=window)
     batch = SimpleNamespace(

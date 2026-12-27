@@ -142,11 +142,28 @@ def _paged(
     tl.store(O + offset[:, None] * 128 + d[None, :], result, mask=valid[:, None])
 
 
+def _prefill_slices(total):
+    # On 148 SMs, 37 query tiles x 4 KV heads fill a wave per split.
+    # Three such sets of 8-row tiles give 888 queries. Reserve a final
+    # slice with room for at least three FP32 partials per query.
+    first = 0
+    while total - first > 4096 // 3:
+        yield first, first + 888, 4
+        first += 888
+    size = total - first
+    tiles = triton.cdiv(size, 8)
+    # Minimize waves times work per split under the same workspace cap.
+    limit = min(4, 4096 // size)
+    splits = min(range(2, limit + 1), key=lambda s: triton.cdiv(tiles * s, 37) / s)
+    yield first, total, splits
+
+
 def attention(q, layer, spec, batch, sink):
     group = spec.heads // spec.groups
     n = batch.seq_lens.numel()
     decode = batch.max_seqlen_q == 1 and len(q) == n
     splits = 32 if decode and not spec.window and sink is None else 1
+    plan = ((0, len(q), splits),)
     m, keys, warps, stages = (16 if decode else 64), 64, 4, 2
     if not decode and not spec.window and torch.cuda.get_device_capability(q.device)[0] == 10:
         if batch.max_seqlen_q >= 256:
@@ -154,56 +171,78 @@ def attention(q, layer, spec, batch, sink):
             # Four FP32 partials cost 129 MiB at 1024 queries. Short prefixes
             # rarely cover the extra reduction, so use the host-side table width.
             capacity = batch.block_tables.shape[1] * layer.shape[2]
-            if n == 1 and len(q) <= 1024 and capacity >= 32768 and sink is None and q.dtype == torch.bfloat16:
-                splits = 4
+            if n == 1 and capacity >= 32768 and sink is None and q.dtype == torch.bfloat16:
+                if len(q) <= 1024:
+                    plan = ((0, len(q), 4),)
+                elif len(q) <= 4096:
+                    # Only the 148-SM B300 has been profiled for larger cuts.
+                    device = torch.cuda.get_device_properties(q.device)
+                    if device.minor == 3 and device.multi_processor_count == 148:
+                        plan = tuple(_prefill_slices(len(q)))
         else:
             keys, stages = 128, 3
-    tiles = triton.cdiv(batch.max_seqlen_q * group, m)
     out = q.new_empty((len(q), spec.heads, 128))
     values, lse = out, out
-    if splits > 1:
-        count = len(q) * spec.heads * splits
+    rows = batch.cu_seqlens_q
+    if plan[0][2] > 1:
+        # All slices share one workspace and the same identity row map.
+        count = max((end - start) * parts for start, end, parts in plan) * spec.heads
         values = torch.empty((count, 128), device=q.device, dtype=torch.float32)
         lse = torch.empty(count, device=q.device, dtype=torch.float32)
-    _paged[(n * tiles, spec.groups, splits)](
-        q,
-        layer,
-        values,
-        lse,
-        batch.cu_seqlens_q,
-        batch.seq_lens,
-        batch.block_tables,
-        sink if sink is not None else q,
-        q.stride(0),
-        layer.stride(0),
-        layer.stride(1),
-        layer.stride(2),
-        batch.block_tables.stride(0),
-        tiles,
-        layer.shape[1],
-        layer.shape[2],
-        group,
-        spec.window,
-        sink is not None,
-        splits,
-        m,
-        keys,
-        num_warps=warps,
-        num_stages=stages,
-    )
-    if splits > 1:
-        rows = batch.cu_seqlens_q if decode else torch.arange(len(q), device=q.device, dtype=torch.int32)
-        _decode_merge[(len(q), spec.groups)](
+        if not decode:
+            rows = torch.arange(max(end - start for start, end, _ in plan), device=q.device, dtype=torch.int32)
+    for start, end, splits in plan:
+        size = end - start
+        if size == len(q):
+            query, dest = q, out
+            cu, lengths = batch.cu_seqlens_q, batch.seq_lens
+            max_q = batch.max_seqlen_q
+        else:
+            # The first query in this slice sees the original prefix plus
+            # earlier slices. Only trim the unprocessed suffix from lengths.
+            query, dest = q[start:end], out[start:end]
+            cu = batch.cu_seqlens_q.clamp_max(size)
+            lengths = batch.seq_lens - (len(q) - end)
+            max_q = size
+        tiles = triton.cdiv(max_q * group, m)
+        _paged[(n * tiles, spec.groups, splits)](
+            query,
+            layer,
             values,
             lse,
-            out,
-            rows,
-            out.stride(0),
-            out.stride(1),
-            G=group,
-            GP=group,
-            D=128,
-            S=splits,
-            num_warps=4,
+            cu,
+            lengths,
+            batch.block_tables,
+            sink if sink is not None else q,
+            q.stride(0),
+            layer.stride(0),
+            layer.stride(1),
+            layer.stride(2),
+            batch.block_tables.stride(0),
+            tiles,
+            layer.shape[1],
+            layer.shape[2],
+            group,
+            spec.window,
+            sink is not None,
+            splits,
+            m,
+            keys,
+            num_warps=warps,
+            num_stages=stages,
         )
+        if splits > 1:
+            _decode_merge[(size, spec.groups)](
+                values,
+                lse,
+                dest,
+                rows,
+                out.stride(0),
+                out.stride(1),
+                G=group,
+                GP=group,
+                D=128,
+                S=splits,
+                num_warps=4,
+            )
     return out.flatten(1)
