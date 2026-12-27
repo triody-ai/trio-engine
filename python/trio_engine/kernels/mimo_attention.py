@@ -196,7 +196,7 @@ def _paged(
     tl.store(O + offset[:, None] * 128 + d[None, :], result, mask=valid[:, None])
 
 
-def _prefill_slices(total):
+def _prefill_slices(total, short=False):
     # On 148 SMs, 37 query tiles x 4 KV heads fill a wave per split.
     # Three such sets of 8-row tiles give 888 queries. Reserve a final
     # slice with room for at least three FP32 partials per query.
@@ -208,7 +208,10 @@ def _prefill_slices(total):
     tiles = triton.cdiv(size, 8)
     # Minimize waves times work per split under the same workspace cap.
     limit = min(4, 4096 // size)
-    splits = min(range(2, limit + 1), key=lambda s: triton.cdiv(tiles * s, 37) / s)
+    # A medium prefix cannot amortize a fourth partial. Prefer no merge
+    # when 1, 2 and 3 splits have the same predicted wave time.
+    choices = range(1, 4) if short else range(2, limit + 1)
+    splits = min(choices, key=lambda s: triton.cdiv(tiles * s, 37) / s)
     yield first, total, splits
 
 
@@ -234,14 +237,15 @@ def attention(q, layer, spec, batch, sink):
             # Four FP32 partials cost 129 MiB at 1024 queries. Short prefixes
             # rarely cover the extra reduction, so use the host-side table width.
             capacity = batch.block_tables.shape[1] * layer.shape[2]
-            if n == 1 and capacity >= 32768 and sink is None and q.dtype == torch.bfloat16:
-                if len(q) <= 1024:
+            if n == 1 and capacity >= 16384 and sink is None and q.dtype == torch.bfloat16:
+                short = capacity < 32768
+                if not short and len(q) <= 1024:
                     plan = ((0, len(q), 4),)
-                elif len(q) <= 4096:
-                    # Only the 148-SM B300 has been profiled for larger cuts.
+                elif len(q) <= (1024 if short else 4096):
+                    # Only the 148-SM B300 has been profiled for wave balancing.
                     device = torch.cuda.get_device_properties(q.device)
                     if device.minor == 3 and device.multi_processor_count == 148:
-                        plan = tuple(_prefill_slices(len(q)))
+                        plan = tuple(_prefill_slices(len(q), short))
         else:
             keys, stages = 128, 3
     out = q.new_empty((len(q), spec.heads, 128))

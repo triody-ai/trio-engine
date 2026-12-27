@@ -31,6 +31,15 @@ def test_paged_attention(page, sizes, window, bias):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize(
+    "count,length",
+    [(296, 16384), (297, 16385), (888, 16353), (889, 16352), (945, 32499), (992, 27869), (1024, 32735), (1025, 32735)],
+)
+def test_medium_prefill(count, length):
+    _check_attention(32, 3, [(count, length)], 0, False)
+
+
+@pytest.mark.gpu
 def test_multipage_chunks():
     _check_attention(32, 3, [(257, 32771)], 0, False)
 
