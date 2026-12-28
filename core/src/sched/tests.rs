@@ -1398,6 +1398,62 @@ fn a_finished_node_rolled_back_starts_over_from_its_prompt() {
 }
 
 #[test]
+fn a_finished_window_rolled_back_reads_all_that_is_made_again() {
+    // Two windows, one behind the other: the first has read the six tokens and is done while the second still
+    // reads.  The tokens are cut back to two, and the other four made again before the first window runs.
+    let mut s = window_sched();
+    let mut p = Pipeline::default();
+    let ar = p.add("ar", "ar", None, &["tokens"], 8);
+    let first = p.add("first", "window", Some(ar[0]), &["mid"], 1 << 20);
+    p.outputs = p.add("second", "window", Some(first[0]), &["out"], 1 << 20);
+    let sampling = SamplingParams {
+        max_new: 6,
+        eos: vec![],
+        ..Default::default()
+    };
+    s.open(
+        1,
+        p,
+        HashMap::from([(0, Payload::Tokens(vec![1, 2, 3]))]),
+        HashMap::from([(0, sampling)]),
+        HashMap::new(),
+        HashMap::new(),
+        0,
+        HashMap::new(),
+    )
+    .unwrap();
+    let mut out: Vec<Batch> = Vec::new();
+    let mut read = Vec::new();
+    let mut cut = false;
+    while !s.is_empty() {
+        out.extend(s.schedule(0));
+        // The tokens' batches come back first: the windows run behind them.
+        let tokens = |b: &Batch| matches!(b.steps[0].kind, StepKind::Autoregressive { .. });
+        let batch = out.remove(out.iter().position(tokens).unwrap_or(0));
+        let outs = batch
+            .steps
+            .iter()
+            .map(|r| match &r.kind {
+                StepKind::Autoregressive { .. } => StepOutput::token(5),
+                StepKind::Window { elements, to, .. } => {
+                    if cut && r.node == 1 {
+                        read.push((*to, elements.last().map(|e| e.pos + 1)));
+                    }
+                    StepOutput::elements(vec![(Payload::Bytes(vec![0, 0]), 2)])
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        s.complete(batch.id, outs, 0.001).unwrap();
+        if !cut && s.sessions.get(&1).is_some_and(|r| r.nodes[1].done()) {
+            cut = true;
+            s.truncate(1, 0, 2).unwrap();
+        }
+    }
+    assert_eq!(read, vec![(4, Some(4)), (6, Some(6))]);
+}
+
+#[test]
 fn a_window_rolled_back_reads_again_from_the_stride_its_input_was_cut_in() {
     // A window of two tokens a step that makes one position of each step: what it has read and what it has made
     // are not counted alike.  It reads six tokens in three steps; the tokens are cut back to five, which leaves

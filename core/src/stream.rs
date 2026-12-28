@@ -117,9 +117,10 @@ impl Stream {
         self.cursors.len()
     }
 
-    /// Positions the producer may still push.
+    /// Positions the producer may still push: none while a consumer that let go and holds again (`hold`) is
+    /// more than the buffer behind.
     pub fn credit(&self) -> u64 {
-        self.buffer - (self.head - self.tail())
+        self.buffer.saturating_sub(self.head - self.tail())
     }
 
     /// Positions behind what is there.  On a stream that closed they open it again, a new stretch; on one that
@@ -247,6 +248,11 @@ impl Stream {
         self.drop_behind()
     }
 
+    /// A consumer that was done reads again: what it has not read is held for it.
+    pub fn hold(&mut self, consumer: usize) {
+        self.released[consumer] = false;
+    }
+
     /// Drop what no reader will look at again: every reader's lookback holds, not just the one that moved.
     fn drop_behind(&mut self) -> Vec<Element> {
         let limit = self
@@ -366,6 +372,19 @@ mod tests {
         assert_eq!(s.oldest(), 3);
         let got: Vec<u64> = s.range(3, 5).map(|e| e.pos).collect();
         assert_eq!(got, vec![3, 4]);
+    }
+
+    #[test]
+    fn a_consumer_that_reads_again_holds_what_it_has_not_read() {
+        let mut s = Stream::new(4, 1, None);
+        s.release(0);
+        for i in 0..6 {
+            s.push(tokens(&[i]), 1).unwrap();
+        }
+        s.hold(0);
+        assert_eq!(s.credit(), 0, "six behind, on a buffer of four");
+        assert_eq!(s.advance(0, 3, 0).len(), 3);
+        assert_eq!((s.oldest(), s.credit()), (3, 1));
     }
 
     #[test]

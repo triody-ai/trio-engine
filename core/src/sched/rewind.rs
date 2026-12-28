@@ -97,6 +97,11 @@ impl Scheduler {
         session.lives[n] += 1;
         self.release_elements(dropped);
         let session = self.sessions.get_mut(&id).unwrap();
+        // A node that was done had let go of what it reads.
+        for &s in &session.pipeline.nodes[n].inputs {
+            let reader = session.pipeline.readers(s).position(|m| m == n).unwrap();
+            session.streams[s].hold(reader);
+        }
         let (reader, input) = match session.pipeline.nodes[n].inputs.is_empty() {
             true => (0, None),
             false => {
