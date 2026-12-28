@@ -1,8 +1,9 @@
 """MiMo-V2.6-Flash-RL text decoder and numerical reference for the distributed executor.
 
 The native stepper keeps the released expert weights packed and accepts media
-embeddings from an encoder. One arena must hold the decoder. Expert expansion
-here is for numerical checks, not the multi-GPU serving path.
+embeddings from an encoder. One arena must hold the decoder. On SM103 a single
+BF16 token can replay the selected experts with CUDA graphs. This stepper is
+separate from the multi-GPU serving path.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -259,7 +261,12 @@ def _decode_layers(c, device, dtype, weights):
         if sparse:
             name = f"model.layers.{i}.mlp."
             matrices = _expert_views(weights, name, 256, 4096, 2048)
-            if matrices is not None:
+            gate = weights[name + "gate.weight"]
+            if (
+                matrices is not None
+                and gate.is_cuda
+                and all(t.device == gate.device for pair in matrices for t in pair)
+            ):
                 layers[i] = (decode, matrices)
     return layers
 
@@ -294,6 +301,28 @@ def _mlp(x, weights, name, c, table, decoder=None):
             out.index_add_(0, indices, y * factors[span])
             offset += count
     return out.to(x.dtype)
+
+
+@torch.inference_mode()
+def _capture_experts(decoders, weights, c, table):
+    """Capture in layer order for serial replay on the binding's worker.
+
+    A step consumes each output before replaying the next graph. Concurrent
+    calls on a single stepper would race on both the pool and input buffer.
+    """
+    if not decoders:
+        return {}
+    from ..graph import Captured
+
+    pool = torch.cuda.graph_pool_handle()
+    x = torch.zeros((1, c["hidden_size"]), device=table.device, dtype=torch.bfloat16)
+    graphs = {}
+    for i, decoder in decoders.items():
+        run = partial(_mlp, weights=weights, name=f"model.layers.{i}.mlp.", c=c, table=table, decoder=decoder)
+        graphs[i] = Captured(run, (x,), pool)
+    # Finish Captured's initial replay before handing off to a worker stream.
+    torch.cuda.synchronize(table.device)
+    return graphs
 
 
 @dataclass(frozen=True)
@@ -362,6 +391,7 @@ class MiMo(Stepper):
         self.weights = _load(self.path, b.arena, self.c, self.specs, self.dtype)
         self.table = _table(b.device)
         self.decoders = _decode_layers(self.c, b.device, self.dtype, self.weights)
+        self.expert_graphs = _capture_experts(self.decoders, self.weights, self.c, self.table)
         self.rope = select("rope", b.device)
         self.norm = select("rms_norm", b.device)
         pages = b.arena.pages(b.kv_class, (self.tpp, self.width), self.dtype)
@@ -382,8 +412,13 @@ class MiMo(Stepper):
             v.mul_(scale)
         layer[slots] = qkv[:, -spec.kv :]
         sink = self.weights.get(name + "attention_sink_bias")
-        result = [_attend(q[span], layer[address], spec, mask, sink) for span, address, mask in rows]
-        return F.linear(torch.cat(result), self.weights[name + "o_proj.weight"])
+        if self.decoders and len(q) == 1 and not spec.window and spec.kv == 1280:
+            from ..kernels.mimo_decode import gather
+
+            result = _attend(q, gather(layer, rows[0][1]), spec, None, sink)
+        else:
+            result = torch.cat([_attend(q[span], layer[address], spec, mask, sink) for span, address, mask in rows])
+        return F.linear(result, self.weights[name + "o_proj.weight"])
 
     @torch.inference_mode()
     def forward(self, batch: ArBatch, feeds=()):
@@ -400,6 +435,13 @@ class MiMo(Stepper):
         slots = batch.slots.unbind(1)
         lengths, offsets = batch.seq_lens.tolist(), batch.cu_seqlens_q.tolist()
         rows = {s: list(_rows(batch, lengths, offsets, self.ppc, self.tpp, s.window)) for s in set(self.specs)}
+        if self.decoders and len(x) == 1:
+            # _rows bounds the inner two indices with modulo. Validate the
+            # chunk IDs once before handing the shared addresses to Triton.
+            for spec, spans in rows.items():
+                if not spec.window and spec.kv == 1280:
+                    chunk = spans[0][1][0]
+                    torch._assert_async(((chunk >= 0) & (chunk < len(self.layers[0]))).all())
         angles = {s: s.angles(batch.positions) for s in rows}
         eps = self.c["layernorm_epsilon"]
         for i, (spec, layer) in enumerate(zip(self.specs, self.layers, strict=True)):
@@ -407,7 +449,12 @@ class MiMo(Stepper):
             h = self.norm(x, w[name + "input_layernorm.weight"], eps)
             x = x + self._attention(h, slots, layer, spec, name + "self_attn.", rows[spec], angles[spec])
             h = self.norm(x, w[name + "post_attention_layernorm.weight"], eps)
-            x = x + _mlp(h, w, name + "mlp.", self.c, self.table, self.decoders.get(i))
+            if len(h) == 1 and i in self.expert_graphs:
+                graph = self.expert_graphs[i]
+                graph.inputs[0].copy_(h)
+                x = x + graph()
+            else:
+                x = x + _mlp(h, w, name + "mlp.", self.c, self.table, self.decoders.get(i))
         if not batch.sampling.rows:
             return None
         h = self.norm(x[batch.logits_idx], w["model.norm.weight"], eps)

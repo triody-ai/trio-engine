@@ -1,0 +1,44 @@
+# Native single-token MiMo decode on B300
+
+This is a single-device `trio_engine.models.mimo_native.MiMo.step` comparison against the arithmetic and dispatch in `41ea997`. It measures the in-tree reference executor. The separate archived graph worker is not in this branch. Neither its historical timings nor any hosted API latencies are the denominator.
+
+## Reproduce
+
+Use a B300, PyTorch 2.14.0+cu130, and the [MiMo-V2.6-Flash-RL config](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-RL/blob/9ab15d2b55a7c40b0886b26ca22ef3b52f1d9f92/config.json). From an installed checkout, with the reference override unset, run
+
+```sh
+python -m pytest -q tests/kernels/test_mimo_decode.py
+python scripts/mimo_decode_router.py
+python scripts/mimo_decode_bench.py /path/to/config-directory --repeats 4
+```
+
+The benchmark builds all 48 layers, with independent packed weights for 256 experts in each of the 47 sparse layers. It uses the native weight manifest and `Run.tensor` layout. The seed is 831. Weights and shuffled BF16 KV pages are synthetic. Model and KV allocations together were 209,432,086,528 bytes. It calls the native stepper with greedy sampling and one token per request. It omits checkpoint loading, encoder, prefill, scheduler, transport and action execution. The Modal runner imported the native decoder, arena, batch, sampler and kernel modules directly, without the server or Rust scheduler.
+
+Input IDs are teacher-forced visible DSL from two synthetic office scenarios. C1 turn 2 is move and click. SF1 turn 3 writes one progress note before a move and click. The hosted input counts (6,546 and 6,659) set the synthetic KV lengths. They do not establish the actual Trio tokenization of those prompts. Two longer stress histories use the same ten-token click. This isolates the compute path. It does not establish task performance, TTFT or service FPS.
+
+## Measurements
+
+At each history length the script checks finite, byte-identical full logits at every position, then times four sequence repeats per arm in alternating order. Each step includes batch construction, KV writes, all layers, the LM head, sampling and the return of the token to the CPU. Every sampled token must match the reference. Step medians pool all steps per arm, while sequence medians are taken over the four sums. The latter preserve the impact of alternating slow and fast positions.
+
+The first [eager trial](eager.jsonl) measured experts and then KV gathering. The 10-step long-history median went from 1,892.89 to 729.38 to 665.16 ms. The gather barely moved the short workloads. A separate paired trial measures graph replay on top.
+
+[Final paired trial](samples.jsonl). All values in ms except the last column.
+
+| Initial KV | Steps | Reference per step | Experts | + Gather | + Graph | Reference sequence | Final sequence | Sequence speedup |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 6,546 | 10 | 115.80 | 27.49 | 27.54 | 16.75 | 1,156.43 | 167.09 | 6.92× |
+| 6,659 | 40 | 115.86 | 27.58 | 27.65 | 16.83 | 4,627.79 | 669.78 | 6.91× |
+| 32,499 | 10 | 121.41 | 28.09 | 27.96 | 20.55 | 1,211.87 | 203.90 | 5.94× |
+| 163,840 | 10 | 163.35 | 65.72 | 54.07 | 53.54 | 1,623.27 | 525.09 | 3.09× |
+
+The final run matched 47 layer outputs and every one of the 152,576 logits at each of 70 positions byte for byte. All 1,120 timed step outputs matched. The two B300 allocations had different eager times. Ratios use controls on the same allocation. The long-history step distribution is bimodal, around 28.6 and 78.2 ms after optimization, so the step median alone is a poor latency predictor.
+
+Graph capture took 87.8 ms **after** warmup. This excludes JIT and checkpoint loading. The reported allocator reserve delta was −48 MiB because cached allocations were released. It cannot measure graph footprint. One 64 MiB workspace is reused across projections in a shared graph pool, with extra graph metadata and library workspaces. The 47 captures belong to one binding and replay in layer order, consuming each output immediately on the same worker stream. Do not run the same bound stepper concurrently.
+
+## Decisions and limits
+
+- A separate CUDA graph replay of the 47 FP32 gate chains took 0.927 ms. In the initial eager diagnostic at 6,546 positions a step took 146.80 ms, and bypassing the sparse MLPs left 22.55 ms. The bypass is a diagnostic that changes the computation. It is excluded from speedup calculations.
+- Keep top-k routing unchanged, sort selected experts on device and combine in ascending order. A two-expert gate/up GEMV and four-expert down batch preserved reference results. Wider batching changed BF16 values and was rejected. The fixed scratch size is 64 MiB. The scale test exhausts all 256 packed byte codes against all 256 scale codes, including the subnormal scale at code zero.
+- At 163,841 positions, nine strided PV operations accounted for 58.05 ms in an intermediate CUDA trace. A single isolated PV took 6.35 ms at that length but 0.19 ms at 163,848. Faster regrouping changed outputs. The gather instead preserves row contents, improving a standalone shuffled global KV read from 1.417 to 0.135 ms per layer at 163,841.
+- The active weights in this representation total 15.843 GB per token, including 8.965 GB of attention projections and 5.027 GB of packed experts and scales. Reading these and the visible KV once, with no workspace traffic and an assumed 8 TB/s, gives an optimistic 2.00 ms at 6,546 and 2.46 ms at 163,840. At this batch size and representation even the optimistic bandwidth estimate falls well short of 1,000× over eager. It is not a measured lower bound on other architectures.
+- The prefill work in #80 adds separate kernels. Do not multiply gains across the two stages. A future change to expert packing must revalidate the storage views. Irregular strides fall back to the eager path. The optimized path requires SM103, BF16, the release MXFP4 dimensions and a single input row. `TRIO_REFERENCE_KERNELS=1` disables it. Other torch, Triton and cuBLAS versions need independent numerical checks before deployment.

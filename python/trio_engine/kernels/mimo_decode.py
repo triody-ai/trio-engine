@@ -65,3 +65,24 @@ def decode(x, ids, mix, weights):
     out = torch.empty_like(x)
     _combine[(16,)](y, mix, out, 4096, enable_fp_fusion=False)
     return out
+
+
+@triton.jit(do_not_specialize=["n"])
+def _read(L, O, A, B, C, n, S0: tl.constexpr, S1: tl.constexpr, S2: tl.constexpr):
+    i = tl.program_id(0) * 2 + tl.arange(0, 2)
+    chunk = tl.load(A + i, mask=i < n, other=0).to(tl.int64)
+    page = tl.load(B + i, mask=i < n, other=0).to(tl.int64)
+    token = tl.load(C + i, mask=i < n, other=0).to(tl.int64)
+    offset = chunk * S0 + page * S1 + token * S2
+    cols = tl.arange(0, 256)
+    for j in tl.static_range(0, 1280, 256):
+        v = tl.load(L + offset[:, None] + cols[None, :] + j, mask=i[:, None] < n, other=0.0)
+        tl.store(O + i[:, None] * 1280 + cols[None, :] + j, v, mask=i[:, None] < n)
+
+
+def gather(layer, address):
+    """Copy two global KV rows per CTA, accounting for arena chunk padding."""
+    n = address[0].numel()
+    out = layer.new_empty(n, 1280)
+    _read[(triton.cdiv(n, 2),)](layer, out, *address, n, *layer.stride()[:3], num_warps=2)
+    return out

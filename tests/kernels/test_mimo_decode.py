@@ -37,6 +37,7 @@ def test_interleaved_views():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3), reason="B300")
+@torch.inference_mode()
 def test_cuda_packed_experts(monkeypatch):
     torch.manual_seed(913)
     dev = torch.device("cuda")
@@ -58,11 +59,15 @@ def test_cuda_packed_experts(monkeypatch):
     assert not mimo._decode_layers(cfg, dev, torch.bfloat16, w)
     monkeypatch.delenv("TRIO_REFERENCE_KERNELS")
     decoder = mimo._decode_layers(cfg, dev, torch.bfloat16, w)[0]
+    graph = mimo._capture_experts({0: decoder}, w, cfg, table)[0]
     for n in (1, 2, 1):
         x = torch.randn((n, 4096), dtype=torch.bfloat16, device=dev)
         expected = mimo._mlp(x, w, name, cfg, table)
         actual = mimo._mlp(x, w, name, cfg, table, decoder)
         assert torch.equal(actual, expected)
+        if n == 1:
+            graph.inputs[0].copy_(x)
+            assert torch.equal(graph(), expected)
         # Select the highest experts so index arithmetic crosses the 2 GiB offset.
         bias[-8:] = 10
 
@@ -83,3 +88,19 @@ def test_unpack_all_byte_and_scale_codes():
     )
     ref = (table[w.long()].view(256, -1) * torch.exp2(codes.float() - 127)[:, None]).to(output.dtype)
     torch.testing.assert_close(output.view_as(ref), ref, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3), reason="B300")
+def test_global_kv_gather():
+    from trio_engine.kernels.mimo_decode import gather
+
+    layer = torch.randn((5, 4, 32, 1600), device="cuda", dtype=torch.bfloat16)[:, :3, :, 160:1440]
+    for n in (1, 3, 257, 512):
+        pos = torch.arange(n, device="cuda")
+        page = ((pos // 32 + 7) % 15).int()
+        address = (page // 3, page % 3, pos % 32)
+        assert torch.equal(layer[address], gather(layer, address))
+
+
+def test_reference_skips_capture():
+    assert mimo._capture_experts({}, {}, {}, None) == {}
