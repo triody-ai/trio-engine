@@ -57,6 +57,10 @@ impl Scheduler {
             .ok_or("cannot truncate a stream the client gives")?;
         // Everything downstream is rewound too: refuse before touching anything.
         Self::rewindable(session, n)?;
+        if session.nodes[n].done() && pos >= session.streams[s].head() {
+            // It has said all it will, and none of that is cut.
+            return Ok(());
+        }
         let spec = &self.steppers[session.steppers[n]].spec;
         session.nodes[n].keeps(spec, pos.min(session.streams[s].head()))?;
         self.rewind(id, n, pos);
@@ -93,6 +97,11 @@ impl Scheduler {
         session.lives[n] += 1;
         self.release_elements(dropped);
         let session = self.sessions.get_mut(&id).unwrap();
+        // A node that was done had let go of what it reads.
+        for &s in &session.pipeline.nodes[n].inputs {
+            let reader = session.pipeline.readers(s).position(|m| m == n).unwrap();
+            session.streams[s].hold(reader);
+        }
         let (reader, input) = match session.pipeline.nodes[n].inputs.is_empty() {
             true => (0, None),
             false => {
