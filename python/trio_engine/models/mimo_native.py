@@ -8,6 +8,7 @@ here is for numerical checks, not the multi-GPU serving path.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -214,7 +215,56 @@ def _swiglu(x, weights, name, table):
     return project(F.silu(project(x, "gate")) * project(x, "up"), "down")
 
 
-def _mlp(x, weights, name, c, table):
+def _expert_views(weights, name, count, hidden, middle):
+    """View each projection across the interleaved, arena-backed expert weights."""
+    projections = []
+    for proj, rows, cols in (("gate", middle, hidden), ("up", middle, hidden), ("down", hidden, middle)):
+        pair = []
+        for suffix, packing in (("weight", 2), ("weight_scale", 32)):
+            matrices = [weights[f"{name}experts.{i}.{proj}_proj.{suffix}"] for i in range(count)]
+            first = matrices[0]
+            stride = matrices[1].storage_offset() - first.storage_offset()
+            if stride < first.numel() or any(
+                t.dtype != torch.uint8
+                or not t.is_contiguous()
+                or t.shape != (rows, cols // packing)
+                or t.untyped_storage() is not first.untyped_storage()
+                or t.storage_offset() != first.storage_offset() + i * stride
+                for i, t in enumerate(matrices)
+            ):
+                return None
+            pair.append(first.as_strided((count, *first.shape), (stride, *first.stride())))
+        projections.append(tuple(pair))
+    return tuple(projections)
+
+
+def _decode_layers(c, device, dtype, weights):
+    if (
+        device.type != "cuda"
+        or dtype != torch.bfloat16
+        or not c.get("quantization_config")
+        or not any(c["moe_layer_freq"])
+        or (c["hidden_size"], c["moe_intermediate_size"], c["n_routed_experts"], c["num_experts_per_tok"])
+        != (4096, 2048, 256, 8)
+        or os.environ.get("TRIO_REFERENCE_KERNELS")
+        or torch.cuda.get_device_capability(device) != (10, 3)
+    ):
+        return {}
+    try:
+        from ..kernels.mimo_decode import decode
+    except ImportError:
+        return {}
+    layers = {}
+    for i, sparse in enumerate(c["moe_layer_freq"]):
+        if sparse:
+            name = f"model.layers.{i}.mlp."
+            matrices = _expert_views(weights, name, 256, 4096, 2048)
+            if matrices is not None:
+                layers[i] = (decode, matrices)
+    return layers
+
+
+def _mlp(x, weights, name, c, table, decoder=None):
     if name + "gate.weight" not in weights:
         return _swiglu(x, weights, name, table)
     top = c["num_experts_per_tok"]
@@ -226,6 +276,9 @@ def _mlp(x, weights, name, c, table):
         mix = mix / (mix.sum(-1, keepdim=True) + 1e-20)
     if c.get("routed_scaling_factor") is not None:
         mix *= c["routed_scaling_factor"]
+    if decoder is not None and len(x) == 1:
+        decode, matrices = decoder
+        return decode(x, ids, mix, matrices)
     # Project all rows of each active expert together, without one-hot masks.
     counts = torch.bincount(ids.flatten(), minlength=scores.shape[1]).tolist()
     order = ids.flatten().argsort()
@@ -308,6 +361,7 @@ class MiMo(Stepper):
         self.device = b.device
         self.weights = _load(self.path, b.arena, self.c, self.specs, self.dtype)
         self.table = _table(b.device)
+        self.decoders = _decode_layers(self.c, b.device, self.dtype, self.weights)
         self.rope = select("rope", b.device)
         self.norm = select("rms_norm", b.device)
         pages = b.arena.pages(b.kv_class, (self.tpp, self.width), self.dtype)
@@ -353,7 +407,7 @@ class MiMo(Stepper):
             h = self.norm(x, w[name + "input_layernorm.weight"], eps)
             x = x + self._attention(h, slots, layer, spec, name + "self_attn.", rows[spec], angles[spec])
             h = self.norm(x, w[name + "post_attention_layernorm.weight"], eps)
-            x = x + _mlp(h, w, name + "mlp.", self.c, self.table)
+            x = x + _mlp(h, w, name + "mlp.", self.c, self.table, self.decoders.get(i))
         if not batch.sampling.rows:
             return None
         h = self.norm(x[batch.logits_idx], w["model.norm.weight"], eps)

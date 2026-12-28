@@ -1,0 +1,67 @@
+"""One-token MiMo MXFP4 experts. Keep the routed indices on the device."""
+
+import torch
+import torch.nn.functional as F
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _unpack(W, S, IDS, OUT, WS: tl.constexpr, SS: tl.constexpr, SIZE: tl.constexpr, B: tl.constexpr):
+    slot = tl.program_id(1)
+    # A 256-expert layer spans more than 2 GiB.
+    expert = tl.load(IDS + slot).to(tl.int64)
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    byte = tl.load(W + expert * WS + i).to(tl.int32)
+    power = tl.load(S + expert * SS + i // 16).to(tl.int32)
+    # E8M0 code 0 means 2**-127, which exp2 can flush to zero.
+    scale = tl.where(power == 0, 1 << 22, power << 23).to(tl.float32, bitcast=True)
+    # E2M1 magnitudes 0, .5, 1, 1.5, 2, 3, 4, 6. For normal values the
+    # exponent and mantissa already occupy adjacent bits in the nibble.
+    code = tl.join(byte & 15, byte >> 4)
+    mag = code & 7
+    bits = tl.where(mag > 1, (126 << 23) + (mag << 22), mag * (126 << 23))
+    pair = (bits | ((code & 8) << 28)).to(tl.float32, bitcast=True)
+    values = tl.reshape(pair * scale[:, None], (2 * B,))
+    pos = slot * SIZE + tl.program_id(0) * (2 * B) + tl.arange(0, 2 * B)
+    tl.store(OUT + pos, values.to(tl.bfloat16))
+
+
+@triton.jit
+def _combine(X, MIX, OUT, N: tl.constexpr):
+    i = tl.program_id(0) * 256 + tl.arange(0, 256)
+    acc = tl.full((256,), 0, tl.float32)
+    for j in tl.static_range(8):
+        acc += tl.load(X + j * N + i).to(tl.float32) * tl.load(MIX + j)
+    tl.store(OUT + i, acc)
+
+
+def decode(x, ids, mix, weights):
+    """Eight selected experts, processed in ascending expert order like the reference."""
+    ids, order = ids.sort()
+    mix = mix.gather(1, order)
+    # Reuse 64 MiB between projections instead of decoding the whole expert bank.
+    scratch = x.new_empty((4, 2048 * 4096))
+
+    def project(hidden, matrices, down=False):
+        w, scale = matrices
+        size = scratch.shape[1]
+        out = []
+        for start in (0, 4):
+            _unpack[(size // 2048, 4)](
+                w, scale, ids[:, start:], scratch, w.stride(0), scale.stride(0), size, 1024, num_warps=2
+            )
+            if down:
+                y = torch.bmm(scratch.view(4, 4096, 2048), hidden[start : start + 4, :, None])
+                out.append(y.squeeze(-1))
+            else:
+                # Wider GEMVs select a different accumulation order on SM103.
+                for pair in scratch.split(2):
+                    out.append(F.linear(hidden, pair.view(4096, 4096)).view(2, 2048))
+        return torch.cat(out)
+
+    gate, up, down = weights
+    y = project(F.silu(project(x, gate)) * project(x, up), down, down=True)
+    out = torch.empty_like(x)
+    _combine[(16,)](y, mix, out, 4096, enable_fp_fusion=False)
+    return out
