@@ -1,10 +1,86 @@
 # Taco Live Harness replay
 
-Keep [live_agent](../live_agent) as the fixed workload for kernel and version
-comparisons. This companion benchmark targets the requests that Taco sends at
-decision boundaries, including accumulated audio, command receipts, inspection
-frames and context rollover. Track the remaining attribution work in [#79](https://github.com/triody-ai/trio-engine/issues/79).
+Keep [live_agent](../live_agent) as the fixed workload for comparing kernels
+and versions. This companion replays the full provider request from each
+Taco decision, including its recorded history. Generated text is scored and
+discarded. It never enters a later request or reaches a device.
 
-Only generated media and scripted tasks belong in fixtures. Offline replay
-checks workload fidelity. Inference measurements require a native Trio worker
-([#83](https://github.com/triody-ai/trio-engine/issues/83)).
+## Run from the Trio repository root
+
+With Python 3.12 and the base project dependencies, anyone can test the reader.
+This runs the CLI on a miniature generated recording with JPEG, WAV, all four
+logical roles and a window switch. No Taco checkout, Rust build, GPU or API key
+is needed.
+
+```sh
+export PYTHONPATH="$PWD/python"
+python -m pytest -q bench/harness_replay/test_replay.py
+```
+
+To capture the full workload, use a trusted Taco checkout with the matching
+dependencies installed in `harness/node_modules` and Node 22.21.1. Set
+`TACO_DIR` and choose the commit to compare. Use a fresh path outside Git.
+The script exports that commit into a temporary directory and never reads
+recordings. It runs the Live Loop, SimDesktop and hosted MiMo adapter with
+a scripted provider and virtual clock. Only the IDs are normalized for
+repeatability. **Keep the trace private.** It includes the entire system
+prompt and serialized messages even though the screens and audio are generated.
+
+```sh
+export TACO_TRACE="$(mktemp -d)/cuts.json.gz"
+bash bench/harness_replay/capture.sh "$TACO_DIR" "$TACO_TRACE" origin/main
+python bench/harness_replay/replay.py "$TACO_TRACE"
+python -m pytest -q bench/harness_replay/test_replay.py bench/live_agent/test_live_agent.py
+```
+
+The reference capture has 21 journal events and 12 requests. Five 250 ms
+slices produce 250, 500, 750, 1000 and 1000 ms WAV windows and one retained
+image by the fifth request. Two observations arrive during a pending decision.
+The next cut consumes both. A single request, move and click batch produces
+a developer record, computer receipt and user feedback. Inspect adds a
+1334×864 image. Two forced window switches retain the active task. A lost
+move acknowledgement then yields a computer-only decision. Capture assertions
+flag changes to this scenario so a workload shift cannot masquerade as an
+engine speedup.
+
+## Measure inference
+
+The clean branch currently lacks the native multimodal worker
+([#83](https://github.com/triody-ai/trio-engine/issues/83)). The following
+command requires Trio's NativeExecutor, Encoders and the projection probe.
+It fails closed when they are absent. Use the environment for that native
+revision, including a compatible tokenizer with encode and offsets support
+(tested API with tokenizers 0.22.2).
+
+```sh
+python bench/harness_replay/replay.py "$TACO_TRACE" --native "$CHECKPOINT" --context 32768
+```
+
+Run one session per process. Keep the trace SHA-256, checkout, checkpoint,
+tokenizer, GPU and cache settings with each report. The first decision
+includes cold worker costs. Each decision has its own absolute deadline,
+so a slow generation increases dispatch lateness without shifting later
+deadlines. Window changes replace the logical prompt on the same worker.
+The arrival schedule and cut membership are fixed by capture, with no
+adaptive rescheduling during inference.
+
+- Offline mode checks event order, decodes the media and renders each request
+  with Trio's MiMo template. The role byte counts include template and media
+  placeholder text. They exclude raw payloads. Image dimensions and WAV
+  durations cover the **full** request. Fresh audio counts only new PCM.
+  Scripted rates come from the virtual clock.
+- Native mode compares consecutive expanded prompt IDs. Eligible positions
+  are common whole pages, leaving one position for logits. Misses and extra
+  hits are relative to that prompt-only comparison. Generated KV may produce
+  extra hits. Actual cached positions come from the worker. Token offsets
+  crossing roles count as unattributed. Encoded media inherit the source
+  role. Service time covers generation, excluding fixture decoding and
+  attribution. Latency summaries use nearest-rank percentiles.
+- Exact match compares trimmed generated text to the scripted response and
+  requires a normal stop. It cannot establish task success. Truncation exits
+  nonzero after reporting. Invalid inputs, worker errors or inconsistent
+  token counts abort without a score.
+
+The scripted timings, tone and desktop are controlled test inputs. Calibration
+on held-out real sessions and multi-client loads remain open in
+[#79](https://github.com/triody-ai/trio-engine/issues/79).
