@@ -120,16 +120,16 @@ def checkpoint(path, packed=False, *, release_heads=False):
     return config, expected
 
 
-def run(path, budget, prompts, logits=None):
+def run(path, budget, prompts, logits=None, *, compact=False):
     class Capture(MiMo):
-        def forward(self, batch, feeds):
-            output = super().forward(batch, feeds)
+        def forward(self, batch, feeds, **kwargs):
+            output = super().forward(batch, feeds, **kwargs)
             if logits is not None and output is not None:
                 logits.append(output)
             return output
 
     with Engine(START, "cpu", memory=32 << 20) as engine:
-        lm = Capture(path, budget, tokens_per_page=3)
+        lm = Capture(path, budget, tokens_per_page=3, compact_kv=compact)
         engine.add(lm)
         records = []
         for prompt in prompts:
@@ -203,6 +203,9 @@ def test_release_layout_without_allocating_weights(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(config))
     lm = MiMo(tmp_path, dtype=torch.bfloat16)
     assert lm.manifest.state_bytes_per_token == 222720
+    compact = MiMo(tmp_path, dtype=torch.bfloat16, compact_kv=True)
+    assert compact.manifest.state_bytes_per_token == 23040
+    assert compact.manifest.state_pages == (655360, 39)
     assert lm.specs[0].rotary == lm.specs[1].rotary == 64
     shape = {k: size for k, size, _ in _weights(config, lm.specs[:2], lm.dtype)}
     assert shape["model.layers.0.self_attn.qkv_proj.weight"] == (13568, 4096)
@@ -213,7 +216,8 @@ def test_release_layout_without_allocating_weights(tmp_path):
     assert shape["model.layers.1.mlp.experts.0.down_proj.weight_scale"] == (4096, 64)
 
 
-def test_incremental_media_pages_match_full_context(tmp_path):
+@pytest.mark.parametrize("compact", [False, True])
+def test_incremental_media_pages_match_full_context(tmp_path, compact):
     """Replace two token 19s with encoder outputs and append while the same KV pages are live."""
     _, weights = checkpoint(tmp_path, packed=True)
     embedding = weights["model.embed_tokens.weight"][19]
@@ -238,7 +242,7 @@ def test_incremental_media_pages_match_full_context(tmp_path):
     records = []
     with Engine(START, "cpu", memory=32 << 20) as engine:
         engine.add(Feed())
-        engine.add(MiMo(tmp_path, 3, tokens_per_page=2))
+        engine.add(MiMo(tmp_path, 3, tokens_per_page=2, compact_kv=compact))
         sid = engine.open(
             pipeline.llm("lm", "encoder", buffer=64),
             {"lm": ("tokens", [])},
@@ -272,3 +276,75 @@ def test_sliding_window_boundary(tmp_path):
     # Greedy tokens from recomputing the full prompt with the same HF revision as above.
     oracle = [[46, 22, 12, 15, 44, 25], [36, 9, 25, 6, 25, 43], [22, 2, 22, 48, 25, 43]]
     assert run(tmp_path, 512, prompts) == run(tmp_path, 23, prompts) == oracle
+
+
+@pytest.mark.parametrize("budget", [3, 64, 512])
+def test_compact_kv_multiple_sessions_and_wraps(tmp_path, budget):
+    checkpoint(tmp_path, packed=True, release_heads=True)
+    prompts = [[(i * 17 + n) % 53 for i in range(n)] for n in (127, 128, 129, 273)]
+    reference, actual = [], []
+    expected = run(tmp_path, budget, prompts, reference)
+    assert run(tmp_path, budget, prompts, actual, compact=True) == expected
+    torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+
+
+def test_compact_kv_shared_prefix_stays_read_only(tmp_path):
+    checkpoint(tmp_path, packed=True)
+    prefix = [7, 2, 1, 3, 8, 16, 5, 9]
+    suffixes = [[2, 4], [22, 4, 17, 21, 33, 9, 23], [2, 4]]
+
+    class Feed(Stepper):
+        manifest = Manifest(name="encoder", stride=64, emit=64 * 4, max_num_batched_tokens=64)
+
+        def bind(self, b):
+            pass
+
+    actual = []
+
+    class Capture(MiMo):
+        def forward(self, batch, feeds, **kwargs):
+            logits = super().forward(batch, feeds, **kwargs)
+            if logits is not None:
+                actual.append(logits)
+            return logits
+
+    with Engine(START, "cpu", memory=32 << 20) as engine:
+        engine.add(Feed())
+        engine.add(Capture(tmp_path, 8, tokens_per_page=2, compact_kv=True))
+        for cached, suffix in zip((0, 8, 8), suffixes, strict=True):
+            sid = engine.open(
+                pipeline.llm("lm", "encoder", buffer=128),
+                {"lm": ("tokens", [])},
+                {"lm": {"max_new": 1, "temperature": 0.0}},
+            )
+            assert engine.start_live(sid, prefix + suffix, [], limit=64, prefix=8) == cached
+            while engine.step():
+                pass
+            engine.abort(sid)
+    assert len(actual) == len(suffixes)
+    for output, suffix in zip(actual, suffixes, strict=True):
+        baseline = []
+        run(tmp_path, 8, [prefix + suffix], baseline)
+        torch.testing.assert_close(output, baseline[0], rtol=0, atol=0)
+
+
+def test_compact_kv_rewinds_after_ring_wrap(tmp_path):
+    checkpoint(tmp_path, packed=True)
+    prompt = PROMPTS[0]
+    expected = run(tmp_path, 32, [prompt])[0]
+    events = []
+    with Engine(START, "cpu", memory=32 << 20, overlap=False) as engine:
+        engine.add(MiMo(tmp_path, 32, tokens_per_page=2, compact_kv=True))
+        sid = engine.open(
+            pipeline.llm("lm"),
+            {"lm": ("tokens", prompt)},
+            {"lm": {"max_new": 6, "temperature": 0.0, "eos": []}},
+            on_event=events.append,
+        )
+        for _ in range(5):
+            engine.step()
+        engine.truncate(sid, "lm.text", 1)
+        events.clear()
+        while engine.step():
+            pass
+    assert [e.data[0] for e in events if e.kind == "output"] == expected[1:]

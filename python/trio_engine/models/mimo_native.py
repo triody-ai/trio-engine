@@ -70,7 +70,7 @@ class Attention:
         return angle.cos(), angle.sin()
 
 
-def _rows(batch, lengths, offsets, ppc, tpp, window):
+def _rows(batch, lengths, offsets, ppc, tpp, window, compact=False):
     """Gather addresses and causal visibility, shared across layers with the same window."""
     for i, (start, end, length) in enumerate(zip(offsets, offsets[1:], lengths)):
         # Bound a local prefill tile to two windows' worth of keys, even
@@ -80,17 +80,22 @@ def _rows(batch, lengths, offsets, ppc, tpp, window):
             first = length - (end - lo)
             left = max(first + 1 - window, 0) if window else 0
             pos = torch.arange(left, first + hi - lo, device=batch.input_ids.device)
-            pages = batch.block_tables[i, pos // tpp]
             mask = None
             if hi - lo > 1:
-                distance = pos[first - left :, None] - pos
-                mask = distance < 0
+                query = pos[first - left :, None]
+                mask = query < pos
                 if window:
-                    mask |= distance >= window
-            yield slice(lo, hi), (pages // ppc, pages % ppc, pos % tpp), mask
+                    mask |= query - pos >= window
+            if compact and window:
+                ring = pos % window
+                address = (i, ring[: first - left], ring[first - left :])
+            else:
+                pages = batch.block_tables[i, pos // tpp]
+                address = (pages // ppc, pages % ppc, pos % tpp)
+            yield slice(lo, hi), address, mask
 
 
-def _attend(q, kv, spec, mask, sink):
+def _attend(q, kv, spec, mask, sink, *, bounded=False):
     """Broadcast each KV head over its own query group. The sink is a logit with value zero."""
     groups, dim = spec.groups, spec.dim
     k, v = kv.split((groups * dim, groups * spec.value_dim), dim=-1)
@@ -101,7 +106,15 @@ def _attend(q, kv, spec, mask, sink):
         scores.masked_fill_(mask, -math.inf)
     if sink is not None:
         scores = torch.cat((scores, sink[:, None, None].expand(-1, len(q), 1)), dim=-1)
-    weights = F.softmax(scores, dim=-1, dtype=torch.float32)[..., : len(kv)].to(q.dtype)
+    if bounded and scores.numel() > 1 << 31:
+        # Keep both contractions at their reference shapes. Normalize complete
+        # rows in groups of heads and reuse the BF16 score buffer for weights.
+        heads = 4  # Preserve FP32 vector alignment even for odd-width rows.
+        for block in scores.split(heads):
+            block.copy_(F.softmax(block, dim=-1, dtype=torch.float32))
+        weights = scores[..., : len(kv)]
+    else:
+        weights = F.softmax(scores, dim=-1, dtype=torch.float32)[..., : len(kv)].to(q.dtype)
     values = v.view(-1, groups, spec.value_dim)
     return torch.einsum("hrtk,khd->thrd", weights.unflatten(0, (groups, -1)), values).reshape(len(q), -1)
 
@@ -250,7 +263,7 @@ class Config:
 
 
 class MiMo(Stepper):
-    def __init__(self, path, max_num_batched_tokens=512, *, dtype=torch.float32, tokens_per_page=4):
+    def __init__(self, path, max_num_batched_tokens=512, *, dtype=torch.float32, tokens_per_page=4, compact_kv=False):
         if dtype not in (torch.float32, torch.bfloat16, torch.float16) or tokens_per_page <= 0:
             raise ValueError("expected floating point MiMo KV pages")
         self.path = Path(path)
@@ -291,7 +304,12 @@ class MiMo(Stepper):
         self.dtype = dtype
         self.tpp = tokens_per_page
         # K and V have different widths, and SWA has twice as many KV heads.
-        self.width = sum(spec.kv for spec in self.specs)
+        self.compact_kv = compact_kv
+        local = [s for s in self.specs if compact_kv and s.window]
+        self.width = sum(spec.kv for spec in self.specs if not (compact_kv and spec.window))
+        if compact_kv and (not local or not self.width):
+            raise ValueError("compact MiMo KV needs both global and local layers")
+        self.local_shape = (local[0].window, local[0].kv) if local else None
         size = self.width * dtype.itemsize
         self.manifest = Manifest(
             name="lm",
@@ -300,6 +318,8 @@ class MiMo(Stepper):
             kv_page_bytes=size * self.tpp,
             tokens_per_page=self.tpp,
             state_bytes_per_token=size,
+            state_pages=(math.prod(self.local_shape) * dtype.itemsize, len(local)) if local else None,
+            restores_prefix=compact_kv,
         )
 
     def bind(self, b: Binding):
@@ -312,9 +332,28 @@ class MiMo(Stepper):
         self.norm = select("rms_norm", b.device)
         pages = b.arena.pages(b.kv_class, (self.tpp, self.width), self.dtype)
         self.ppc = pages.shape[1]
-        self.layers = pages.split([spec.kv for spec in self.specs], dim=-1)
+        self.layers = pages.split([s.kv for s in self.specs if not (self.compact_kv and s.window)], dim=-1)
+        if self.compact_kv:
+            self.local = b.arena.pages(b.state_class, self.local_shape, self.dtype)
         feed = b.arena.named.get("encoder.emit")
         self.feeds = b.arena.pages(feed, (self.c["hidden_size"],), torch.float32) if feed is not None else None
+
+    def _session_layers(self, steps):
+        """Resident pages belong to sessions. A restored prefix is read-only."""
+        ppc = self.local.shape[1]
+        count = self.manifest.state_pages[1]
+        windows = [[] for _ in range(count)]
+        for step in steps:
+            state, restore = step.state, step.restore
+            if len(state) != count or (restore and len(restore) != count):
+                raise ValueError("invalid MiMo sliding state")
+            for i, page in enumerate(state):
+                ring = self.local[divmod(page, ppc)]
+                if restore:
+                    ring.copy_(self.local[divmod(restore[i], ppc)])
+                windows[i].append(ring)
+        local, full = iter(windows), iter(self.layers)
+        return [next(local if s.window else full) for s in self.specs]
 
     def _attention(self, x, slots, layer, spec, name, rows, angles):
         qkv = F.linear(x, self.weights[name + "qkv_proj.weight"])
@@ -326,13 +365,27 @@ class MiMo(Stepper):
         scale = self.c.get("attention_value_scale")
         if scale is not None:
             v.mul_(scale)
-        layer[slots] = qkv[:, -spec.kv :]
+        current = qkv[:, -spec.kv :]
         sink = self.weights.get(name + "attention_sink_bias")
-        result = [_attend(q[span], layer[address], spec, mask, sink) for span, address, mask in rows]
+        if self.compact_kv and spec.window:
+            result = []
+            for span, (i, prior, write), mask in rows:
+                # Read the previous tail before writing a tile of up to one
+                # window. A full prefill can wrap the same ring many times.
+                ring = layer[i]
+                kv = torch.cat((ring[prior], current[span]))
+                ring[write] = current[span]
+                result.append(_attend(q[span], kv, spec, mask, sink))
+        else:
+            layer[slots] = current
+            result = [
+                _attend(q[span], layer[address], spec, mask, sink, bounded=self.compact_kv)
+                for span, address, mask in rows
+            ]
         return F.linear(torch.cat(result), self.weights[name + "o_proj.weight"])
 
     @torch.inference_mode()
-    def forward(self, batch: ArBatch, feeds=()):
+    def forward(self, batch: ArBatch, feeds=(), *, steps=()):
         if batch.hole is not None:
             raise ValueError("MiMo does not support skipping a span of cached positions")
         w = self.weights
@@ -345,10 +398,14 @@ class MiMo(Stepper):
             x[batch.input_ids < 0] = self.feeds[ids // ppc, ids % ppc].to(x)
         slots = batch.slots.unbind(1)
         lengths, offsets = batch.seq_lens.tolist(), batch.cu_seqlens_q.tolist()
-        rows = {s: list(_rows(batch, lengths, offsets, self.ppc, self.tpp, s.window)) for s in set(self.specs)}
+        rows = {
+            s: list(_rows(batch, lengths, offsets, self.ppc, self.tpp, s.window, self.compact_kv))
+            for s in set(self.specs)
+        }
         angles = {s: s.angles(batch.positions) for s in rows}
         eps = self.c["layernorm_epsilon"]
-        for i, (spec, layer) in enumerate(zip(self.specs, self.layers, strict=True)):
+        layers = self._session_layers(steps) if self.compact_kv else self.layers
+        for i, (spec, layer) in enumerate(zip(self.specs, layers, strict=True)):
             name = f"model.layers.{i}."
             h = self.norm(x, w[name + "input_layernorm.weight"], eps)
             x = x + self._attention(h, slots, layer, spec, name + "self_attn.", rows[spec], angles[spec])
@@ -362,7 +419,8 @@ class MiMo(Stepper):
     @torch.inference_mode()
     def step(self, steps):
         batch = ArBatch.build(steps, self.tpp, self.ppc, self.device)
-        logits = self.forward(batch, [p for step in steps for p in step.embeds])
+        feeds = [p for step in steps for p in step.embeds]
+        logits = self.forward(batch, feeds, steps=steps) if self.compact_kv else self.forward(batch, feeds)
         sampling = batch.sampling
         out = [None] * len(steps)
         if sampling.rows:

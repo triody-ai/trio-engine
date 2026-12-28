@@ -3,3 +3,34 @@
 The native MiMo-V2.6-Flash-RL BF16/MXFP4 weight manifest in 41ea997 requires 172,926,467,840 bytes. The initial B300 reported 287,438,405,632 bytes total and 286,784,421,888 bytes free. Dense KV storage alone is 222,720 bytes per position. Holding all 524,288 positions alongside weights would require 289,695,891,200 bytes before any workspace.
 
 Nine layers require global history. The 39 others read only their latest 128 positions. Keeping 11,520 BF16 elements per position plus a bounded 99,840-element local state per recent position would reduce this 512K KV requirement from 116,769,423,360 to 12,105,154,560 bytes, ignoring allocator padding.
+
+## Reproduce
+
+Use a single B300 and the [MiMo-V2.6-Flash-RL config](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-RL/blob/9ab15d2b55a7c40b0886b26ca22ef3b52f1d9f92/config.json). From an installed checkout run the following in separate processes.
+
+```sh
+python -m pytest -q tests/models/test_mimo_native.py
+python scripts/mimo_kv_bench.py /path/to/config-directory --attention-only
+python scripts/mimo_kv_bench.py /path/to/config-directory
+```
+
+Enable this layout with `MiMo(path, dtype=torch.bfloat16, compact_kv=True)`. It requires a hybrid model. The default stays dense. The public live prefix API checkpoints local state alongside global pages and restores into private state before a suffix. The scheduler skips ordinary KV-only sharing for stateful nodes and rebuilds state on rollback.
+
+Measurements use the native 48-layer stepper with independent synthetic BF16 and MXFP4 weights and synthetic shuffled history, seed 831, PyTorch 2.14.0+cu130. The harness assigns disjoint ranges in an actual device arena rather than launching the scheduler. Only checkpoint loading is patched at bind. The CPU tests cover the real engine and small checkpoint loader. The B300 runner used the checkout's Python modules directly, without the Rust scheduler. No other draft PR was included.
+
+## Single-device results
+
+[Raw samples](samples.jsonl) include two separate tests. In the first, each attention record contains two arrays of bounded flag, mean ms over two warm calls, peak allocated bytes and differing output count. Peak includes test inputs and retained output tensors. All nine shapes matched the original attention. At 512 queries and 524,288 keys the isolated peak fell from 173.47 GB to 70.41 GB. This saves memory at similar latency. Splitting query rows instead changed 194 BF16 outputs at 129 queries and 471,859 keys. Even normalizing one head at a time changed 191 outputs at 129 queries and 524,287 keys. Processing four heads at once preserved the FP32 alignment and the original contraction shapes.
+
+The second test used 2 MiB chunks and four tokens per page. The physical arena was 185,449,054,208 bytes including weights and padding. On the same prefix, the dense and compact paths matched all 152,576 logits byte for byte after appending 129 positions to 6,546, then after each of two single-token steps. At the larger lengths, a dense all-layer comparison cannot fit. We checked finite append logits and completed ten teacher-forced decode steps at each boundary.
+
+| Final positions | Initial prefix | Append 512 ms | Append 160 ms | 10 decode steps ms | Peak allocated GB | Peak reserved GB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 471,859 | 471,177 | 5,869 | 4,151 | 2,922 | 248.80 | 257.13 |
+| 524,288 | 523,606 | 5,735 | 4,006 | 2,953 | 255.83 | 268.28 |
+
+The two append chunks stand for 672 visual positions, the count produced by the 1024 × 662 preview dimensions in the offline harness fixture. They use token embeddings. Each row is one capacity check, with no throughput claim. These are populated synthetic prefixes, not elapsed time to ingest the entire history. No actual window handoff, image encoding, network, action execution or model quality is measured.
+
+The device exposed 287.44 GB. The CUDA allocator reported a recoverable allocation retry in each process, on the dense control and when moving to the longer prefix respectively. Both completed. Leave workspace outside the arena. A 90% arena reservation would leave only about 29 GB, below the observed 70.38 GB transient requirement at 512 queries. The result applies to this single stream, these batch sizes and the stated arena size. Larger batches may require smaller chunks or a different attention implementation. The model configuration allows 1,048,576 positions. This test stops at 524,288.
+
+The standalone stepper still expands each active expert separately. Its timings do not include the independent decode or prefill optimizations. When integrating them preserve the per-session layer selection, compact local writes and bounds on global workspace. The 512K peak must be rechecked on any combined path.
