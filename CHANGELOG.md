@@ -18,6 +18,10 @@ Qwen models share image preprocessing, page layout and grid positions.
 Use `--pipeline qwen3-thinker` with Qwen3-Omni Instruct to read images
 and audio clips and stream text without loading the speech generator.
 
+`Engine.truncate` panicked on the stream of an autoregressive node that had
+finished while a node downstream was still reading. The node now computes
+its prompt again and goes on from the cut.
+
 ## 0.10.0: cesium is now trio
 
 Sage-Interaction is served (`trio serve internlm/Sage-Interaction`):

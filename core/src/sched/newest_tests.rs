@@ -162,6 +162,39 @@ fn it_is_not_preempted_but_is_rolled_back_over_what_it_keeps() {
 }
 
 #[test]
+fn once_it_is_done_it_does_not_go_on_from_a_block_it_made() {
+    // A window reads its latents, so the session goes on when it is done.
+    let (mut s, _, latents, mut p) = setup();
+    s.register(
+        Manifest {
+            name: "vae".into(),
+            advance: Advance::Window {
+                stride: 4,
+                lookback: 0,
+                first: 0,
+            },
+            max_num_batched_tokens: 8,
+            max_batch_size: 8,
+            decode_steps: 1,
+            per_element: 1,
+            ..Default::default()
+        },
+        KNOBS,
+    );
+    p.outputs = p.add("vae", "vae", Some(2), &["frames"], 4);
+    open(&mut s, &p, 1, 2, HashMap::new());
+    s.append(1, 0, &prompt(7), 0).unwrap();
+    for _ in 0..2 {
+        block(&mut s, latents);
+    }
+    assert!(s.sessions[&1].nodes[0].done());
+    // Its pages are gone, and it cannot start over: what conditioned it is gone too.
+    let err = s.truncate(1, 1, 1).unwrap_err();
+    assert!(err.contains("no longer keeps"), "{err}");
+    assert_eq!(s.sessions[&1].streams[1].head(), 2, "nothing was cut");
+}
+
+#[test]
 fn streams_that_do_not_advance_together_are_not_cut() {
     let (mut s, _, latents, p) = setup();
     open(&mut s, &p, 1, 8, HashMap::new());

@@ -1326,6 +1326,78 @@ fn truncate_rolls_back_generation_and_consumers() {
 }
 
 #[test]
+fn a_finished_node_rolled_back_starts_over_from_its_prompt() {
+    // The node says its five tokens and is done, its pages gone back, while the window still reads them.  Cut
+    // back to one token, it has no page to go on from: it computes its prompt again, and what it kept.
+    let mut s = window_sched();
+    let prompt: Vec<i32> = (1..10).collect();
+    let sampling = SamplingParams {
+        max_new: 5,
+        eos: vec![],
+        ..Default::default()
+    };
+    s.open(
+        1,
+        window_pipeline(),
+        HashMap::from([(0, Payload::Tokens(prompt))]),
+        HashMap::from([(0, sampling)]),
+        HashMap::new(),
+        HashMap::new(),
+        0,
+        HashMap::new(),
+    )
+    .unwrap();
+    let complete = |s: &mut Scheduler, batch: Batch| {
+        let outs = batch
+            .steps
+            .iter()
+            .map(|r| match &r.kind {
+                StepKind::Autoregressive { .. } => StepOutput::token(5),
+                StepKind::Window { .. } => {
+                    StepOutput::elements(vec![(Payload::Bytes(vec![0, 0]), 2)])
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        s.complete(batch.id, outs, 0.001).unwrap();
+    };
+    while !s.sessions[&1].nodes[0].done() {
+        for batch in s.schedule(0) {
+            complete(&mut s, batch);
+        }
+    }
+    assert!(!s.sessions[&1].nodes[1].done(), "the window still reads");
+    // At its end there is nothing to take back: it is not asked for a sixth token.
+    s.truncate(1, 0, 5).unwrap();
+    assert!(s.sessions[&1].nodes[0].done());
+    s.truncate(1, 0, 1).unwrap();
+    let batch = s.schedule(0).remove(0);
+    let StepKind::Autoregressive {
+        tokens,
+        start,
+        pages,
+        ..
+    } = &batch.steps[0].kind
+    else {
+        panic!("the node that was cut steps first")
+    };
+    // Nine positions of prompt and the token it kept, on three pages of four.
+    assert_eq!((*start + tokens.len() as u64, pages.len()), (10, 3));
+    complete(&mut s, batch);
+    while !s.is_empty() {
+        let batches = s.schedule(0);
+        assert!(!batches.is_empty(), "the session never ended");
+        for batch in batches {
+            complete(&mut s, batch);
+        }
+    }
+    assert_eq!(
+        s.drain_events(0).last(),
+        Some(&Event::Finished { session: 1 })
+    );
+}
+
+#[test]
 fn a_window_rolled_back_reads_again_from_the_stride_its_input_was_cut_in() {
     // A window of two tokens a step that makes one position of each step: what it has read and what it has made
     // are not counted alike.  It reads six tokens in three steps; the tokens are cut back to five, which leaves

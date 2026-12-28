@@ -949,12 +949,14 @@ impl Autoregressive {
     }
 
     /// Whether the node, rolled back to `head` positions of output, still has what its next step attends to:
-    /// one that cannot start over cannot go back past the pages a window of context has let go.
+    /// one that cannot start over cannot go back past the pages a window of context has let go, and has none of
+    /// them once it is done.
     pub(super) fn keeps(&self, spec: &Manifest, head: u64) -> bool {
         let prompt = self.tokens.len() - self.generated as usize;
         let next = self.num_computed_tokens.min(prompt + head as usize - 1);
         let into_kept = spec.keep_prompt && self.base > 0;
-        self.restartable() || (attends_from(spec, next) >= self.base && !into_kept)
+        let gone = self.done && next > 0;
+        self.restartable() || (attends_from(spec, next) >= self.base && !into_kept && !gone)
     }
 
     /// Preempted: its pages go back to the arena, and it starts over from its prompt when it next runs.
@@ -968,6 +970,10 @@ impl Autoregressive {
     /// Rolled back to `head` positions of output: what it said after them is unsaid, and the pages of it go
     /// back.  It resumes from there.
     pub(super) fn rewind(&mut self, head: u64, spec: &Manifest, arena: &mut Arena) {
+        if self.done {
+            // Its pages went back when it finished: it starts over, as a preempted node does.
+            self.forget(spec, arena);
+        }
         // What it forgot is gone from its tokens: what it keeps is computed again from the start, where it
         // would have been had nothing been forgotten.
         let forgot = match &mut self.reading {
