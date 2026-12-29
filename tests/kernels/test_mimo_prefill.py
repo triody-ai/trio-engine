@@ -143,3 +143,30 @@ def test_grouped_prefill_all_expert_counts():
         ref = mimo_prefill.prefill(x, ids, mix, weights)
         out = mimo_grouped.direct(x, ids, mix, weights)
         assert torch.equal(ref.view(torch.uint8), out.view(torch.uint8)), start
+
+
+@pytest.mark.parametrize("n", [514, 747, 748, 1024])
+def test_wide_linear_keeps_both_projection_shapes(n):
+    x, w = torch.randn(n, 64), torch.randn(23, 64)
+    expected = torch.cat([torch.nn.functional.linear(panel, w) for panel in (x[:512], x[512:])])
+    assert torch.equal(mimo._paired_linear(x, w), expected)
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@torch.inference_mode()
+def test_wide_grouped_preserves_old_reductions():
+    from trio_engine.kernels import mimo_grouped
+
+    dev = torch.device("cuda")
+    if not mimo_grouped.supported(dev, wide=True):
+        pytest.skip("unrecognized cuBLAS reduction")
+    torch.manual_seed(32)
+    views = mimo._expert_views(bank(256, 4096, 2048, dev), NAME, 256, 4096, 2048)
+    for q in (514, 747, 748, 1024):
+        x = torch.randn((q, 4096), device=dev, dtype=torch.bfloat16)
+        ids = torch.randn(q, 256, device=dev).topk(8, sorted=False).indices
+        mix = torch.rand(q, 8, device=dev)
+        y = mimo_grouped.direct(x, ids, mix, views, paired=True)
+        chunks = zip(x.split(512), ids.split(512), mix.split(512))
+        ref = torch.cat([mimo_grouped.direct(*args, views) for args in chunks])
+        assert torch.equal(y.view(torch.uint8), ref.view(torch.uint8))

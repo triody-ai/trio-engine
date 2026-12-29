@@ -577,3 +577,29 @@ def test_online_causal_suffix(q, n, monkeypatch):
     torch.testing.assert_close(y[..., :4], expected, atol=0.003, rtol=0.012)
     assert not torch.count_nonzero(y[..., 4:])
     assert not torch.count_nonzero(y[..., :4].masked_select(~visible))
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q", [513, 747, 748, 1024])
+def test_online_ring_snapshot(q):
+    from trio_engine.kernels.mimo_online import sliding
+
+    # A complete ring followed by an unaligned initial write and several wraps.
+    start = 301
+    batch = SimpleNamespace(input_ids=torch.empty(q, device="cuda"))
+    rows = list(mimo._rows(batch, [start + q], [0, q], 1, 4, 128, compact=True))
+    x = torch.zeros(q, 14848, device="cuda", dtype=torch.bfloat16)
+    query = x[:, :12288].view(q, 64, 192)
+    current = x[:, 12288:]
+    ring = x.new_zeros((128, 2560))
+    # Every visible key contributes 1/129, including the zero-valued sink.
+    # A pulse at position 96 must disappear exactly at position 224.
+    current[96, 1536:] = 128
+    current[-1, 1536:] = 64
+    y = sliding(query, current, ring, rows, x.new_zeros(64))
+    expected = torch.zeros_like(y)
+    expected[96:224] = 128 / 129
+    expected[-1] = 64 / 129
+    torch.testing.assert_close(y, expected, atol=0.005, rtol=0)
+    index = torch.arange(start + q - 128, start + q, device=x.device) % 128
+    assert torch.equal(ring[index], current[-128:])
