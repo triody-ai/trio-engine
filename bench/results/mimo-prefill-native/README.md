@@ -59,3 +59,29 @@ over all vocabulary logits after each append and decode. Peak GPU storage
 is PyTorch's maximum allocated bytes, including weights and KV. The native
 model is exercised directly without the scheduler, media encoders, model
 checkpoint, or a network round trip.
+
+## Paired 48-layer results
+
+[Raw records](pairs.jsonl) from 81889fe cover the original and packed
+paths in this branch alone. The device was a single B300 SXM6 AC with
+PyTorch 2.14.0+cu130. Each length has four pairs. Seeds 831 and 1729
+each ran both orders. Each time below sums the two synchronized
+`MiMo.step` calls for 512 and 160 inputs. The following single-token
+call checks that the updated KV remains usable. Its time is recorded
+separately in the third entry of `ms`.
+
+| End position | Original median ms (range) | Packed median ms (range) | Ratio |
+|---:|---:|---:|---:|
+| 32,499 | 6649.61 (6637.41 to 6698.21) | 1242.88 (1240.68 to 1246.90) | 5.35× |
+| 163,840 | 7297.83 (7290.33 to 7308.34) | 1868.66 (1853.57 to 1925.15) | 3.91× |
+
+All eight pairs matched bit for bit on all 3,661,824 logits across
+the three calls. Both paths used about 220.19 GB and 263.63 GB peak
+allocated memory at the two lengths. Attention consumes more time
+as history grows. The expert change saves about 5.4 seconds at both
+lengths. The table excludes any other draft's speedups.
+
+A separate experiment replaced the expert projections with the grouped
+prototype described above. It changed the greedy output on all six
+checks for one seed across these lengths. Those outputs do not qualify
+for the table.
