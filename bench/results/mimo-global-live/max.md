@@ -123,3 +123,37 @@ The session checks native MiMo with compact KV, all 126 replacements,
 the nine Q89 bypasses and the 39 distributions and greedy choices. Seeds,
 timing and peak conventions match F above. The session runs after the
 standalone diagnostics release their tensors.
+
+### Compare the same prefix without extra tokens
+
+The default fixtures add 235 or 1,418 positions in turn two. The first
+addition flips K parity. Among the last seven Q512 chunks at turn 657,
+one has odd K with padding and six have odd K without it. H pairs every
+eight products with eight zeros for odd K. Changing the amount of padding
+can therefore change arithmetic independently of context length.
+
+Use `--ordered --unpadded END` to select one of four cuts of a single
+synthetic engine workload. Only the final eight turns run on the model.
+This benchmark does not exercise a live client, enforce a session
+rotation policy or measure API capacity.
+
+| END | Turns | Total prefill chunks | Q89 fallback K in final eight | Boundary |
+| ---: | ---: | ---: | ---: | --- |
+| 471624 | 657 | 1240 | 469476 | Last turn below 90% of 524288 |
+| 471916 | 658 | 1241 | 469476 | First turn above 90% |
+| 521596 | 728 | 1372 | 520722 | Last turn before the scripted reserve no longer fits |
+| 522870 | 729 | 1375 | 520722 | Reduce the last cap from 2048 to 1420 at K522868 |
+
+The last cap is fixture metadata. The script still samples twice on
+turn 729. Each cut consumes eight pending EOS inputs across 15 prefill
+chunks. The last chunk of each turn and the 31 single-token steps yield
+39 sampled distributions. The final EOS remains pending. Q294 K517761
+at turn 723 has just one key before the PV gap. The defaults miss this
+case. JSON timing rows identify the fixture, baseline A, last turn and
+cap, and distinguish scripted session sampling from layers without sampling.
+
+```sh
+PYTHONPATH=python python scripts/mimo_global_growth.py --shapes 522870
+PYTHONPATH=python python scripts/mimo_global_max.py --ordered --unpadded 522870
+PYTHONPATH="$tmp/python:$tmp/scripts" python scripts/mimo_global_max.py --ordered --unpadded 522870 --turn "$MODEL_DIR"
+```

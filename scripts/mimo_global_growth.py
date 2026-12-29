@@ -16,6 +16,9 @@ from trio_engine.kernels import mimo_global as op
 from trio_engine.models import mimo_native as native
 
 EOS = 151645
+# (turns, extra positions in turn two). The last unpadded turn clips its cap to 1420.
+PADDED = {471859: (657, 235), 524288: (729, 1418)}
+UNPADDED = {471624: (657, 0), 471916: (658, 0), 521596: (728, 0), 522870: (729, 0)}
 
 
 class Row(NamedTuple):
@@ -31,7 +34,7 @@ class Row(NamedTuple):
 
 
 def replay(total):
-    turns, extra = {524288: (729, 1418), 471859: (657, 235)}[total]
+    turns, extra = (PADDED | UNPADDED)[total]
     prior = 0
     for t in range(1, turns + 1):
         i = (t - 2) % 8
@@ -244,12 +247,18 @@ def session(bench, model, pages, state, rows, *, fused=None):
 
 
 def measure(seed, total, case, arms, run):
+    meta = {}
+    if arms == "AH" and total in UNPADDED:
+        end = list(replay(total))[-1]
+        meta = dict(fixture="unpadded", last_turn=end.turn, last_cap=end.cap, baseline="A")
+        meta["sampling"] = "scripted" if case == "session" else "none"
     for arm in arms:
         run(arm)
     for rep in range(5):
         for arm in arms[rep % len(arms) :] + arms[: rep % len(arms)]:
             ms, peak = run(arm)
-            print(json.dumps(dict(seed=seed, total=total, case=case, rep=rep, arm=arm, ms=ms, peak=peak)), flush=True)
+            row = dict(seed=seed, total=total, case=case, rep=rep, arm=arm, ms=ms, peak=peak)
+            print(json.dumps(row | meta), flush=True)
 
 
 def sweep(seed, path):
@@ -273,7 +282,7 @@ def sweep(seed, path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--shapes", type=int, choices=(471859, 524288), help="emit the full numeric fixture on CPU")
+    mode.add_argument("--shapes", type=int, choices=(*PADDED, *UNPADDED), help="emit the full numeric fixture on CPU")
     mode.add_argument("--turn", metavar="MODEL_DIR", help="measure the full eight-turn sequence with #88 compact KV")
     args = parser.parse_args()
     if args.shapes:

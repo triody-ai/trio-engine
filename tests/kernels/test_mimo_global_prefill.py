@@ -203,11 +203,22 @@ def growth(monkeypatch):
     return mimo_global_growth
 
 
-@pytest.mark.parametrize("total,turns,chunks", [(471859, 657, 1241), (524288, 729, 1378)])
+@pytest.mark.parametrize(
+    "total,turns,chunks",
+    [
+        (471859, 657, 1241),
+        (524288, 729, 1378),
+        (471624, 657, 1240),
+        (471916, 658, 1241),
+        (521596, 728, 1372),
+        (522870, 729, 1375),
+    ],
+)
 def test_live_sequence(growth, total, turns, chunks):
     rows = list(growth.replay(total))
     assert len(rows) == turns and sum(1 + r.full for r in rows) == chunks
-    assert [r.q for r in rows[-8:]] == [291, 294, 302, 305, 213, 89, 336, 249]
+    tails = [291, 294, 302, 305, 213, 89, 336, 249]
+    assert [r.q for r in rows[-8:]] == [tails[(t - 2) % 8] for t in range(turns - 7, turns + 1)]
     assert rows[-1].k + rows[-1].samples == total
 
     def request(model, pages, state, start, tokens):
@@ -217,8 +228,39 @@ def test_live_sequence(growth, total, turns, chunks):
     steps = list(growth.steps(SimpleNamespace(request=request), model, [], [], rows[-8:]))
     assert len(steps) == 46 and sum(s.sample for s in steps) == 39
     assert sum(s.tokens[0] == 151645 for s in steps) == 8
+    assert [s.start + len(s.tokens) for s in steps if s.sample] == [
+        r.k + offset for r in rows[-8:] for offset in range(r.samples)
+    ]
     assert all(a.start + len(a.tokens) == b.start for a, b in zip(steps, steps[1:]))
     assert steps[-1].start + 1 == total - 1
+
+
+def test_unpadded_growth_keeps_one_prefix(growth):
+    rows = list(growth.replay(522870))
+    assert rows[1].append == 290
+    for end, turn in [(471624, 657), (471916, 658), (521596, 728), (522870, 729)]:
+        assert list(growth.replay(end)) == rows[:turn]
+        issued = list(growth.shapes(rows[turn - 8 : turn]))
+        assert len(issued) == 14 and sum(q == 512 and k % 2 for q, k in issued) == 6
+    assert (294, 517761) in issued
+    assert rows[-2].cap == 2048 and rows[-1].cap == 1420
+    assert rows[-1].k + 2048 > 524288
+
+
+@pytest.mark.parametrize("total", [471859, 524288, 522870])
+def test_ordered_sampling_metadata(growth, total, capsys):
+    import json
+
+    for case in ("session", (294, 517761)):
+        growth.measure(831, total, case, "AH", lambda arm: (0, 0))
+        records = [json.loads(s) for s in capsys.readouterr().out.splitlines()]
+        assert len(records) == 10 and {r["arm"] for r in records} == {"A", "H"}
+        for r in records:
+            if total == 522870:
+                assert (r["fixture"], r["baseline"], r["last_turn"], r["last_cap"]) == ("unpadded", "A", 729, 1420)
+                assert r["sampling"] == ("scripted" if case == "session" else "none")
+            else:
+                assert set(r) == {"seed", "total", "case", "rep", "arm", "ms", "peak"}
 
 
 @pytest.mark.parametrize("n", [513, 514, 520, 527])
@@ -310,7 +352,7 @@ def test_block_maxima_match_native_pitch_on_live_shapes(growth, total):
         assert scores.storage_offset() == (0 if n % 2 else pad)
 
 
-@pytest.mark.parametrize("total", [471859, 524288])
+@pytest.mark.parametrize("total", [471859, 524288, 471624, 471916, 521596, 522870])
 def test_ordered_launches_cover_live_rows(growth, total, monkeypatch):
     import sys
     from unittest.mock import MagicMock
@@ -348,7 +390,7 @@ def test_ordered_launches_cover_live_rows(growth, total, monkeypatch):
 
 
 @pytest.mark.skipif(not B300, reason="requires B300")
-@pytest.mark.parametrize("q,n", [(512, 32008), (512, 32007), (512, 32006), (305, 32015), (336, 32004)])
+@pytest.mark.parametrize("q,n", [(512, 32008), (512, 32007), (512, 32006), (294, 32001), (305, 32015), (336, 32004)])
 def test_ordered_recompute_matches_native(growth, q, n):
     import mimo_global_max as trial
 

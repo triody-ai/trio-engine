@@ -7,7 +7,7 @@ import math
 
 import torch
 from mimo_global_fused import compile_stats, turns
-from mimo_global_growth import measure, replay, shapes
+from mimo_global_growth import PADDED, UNPADDED, measure, replay, shapes
 from mimo_global_live_bench import SPEC
 from mimo_global_tail_bench import combine as require_odd_pv
 from mimo_global_tail_bench import exact
@@ -227,21 +227,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--turn", metavar="MODEL_DIR", help="load #88 synthetic weights after the layer checks")
     parser.add_argument("--ordered", action="store_true", help="compare A to H, recomputing QK without a score matrix")
+    parser.add_argument(
+        "--unpadded",
+        type=int,
+        choices=tuple(UNPADDED),
+        metavar="END",
+        help="compare A/H on eight scripted turns ending at 471624, 471916, 521596 or 522870 without prefix padding",
+    )
     args = parser.parse_args()
+    if args.unpadded and not args.ordered:
+        parser.error("--unpadded requires --ordered")
+    totals = (args.unpadded,) if args.unpadded else tuple(PADDED)
     if not __debug__ or not torch.cuda.is_available() or torch.__version__ != "2.14.0+cu130":
         parser.error("requires B300, PyTorch 2.14.0+cu130 and enabled assertions")
     assert torch.cuda.get_device_capability() == (10, 3) and op.available(torch.device("cuda:0"))
     arms = "AH" if args.ordered else "AF"
     for seed in (831, 1729):
         torch.manual_seed(seed)
-        for total in (471859, 524288):
+        for total in totals:
             for q, n in shapes(list(replay(total))[-8:]):
                 measure(seed, total, (q, n), arms, layer(q, n, stream=args.ordered))
         torch.cuda.empty_cache()
     if args.turn:
         for seed in (831, 1729):
             if args.ordered:
-                turns(seed, args.turn, ordered=ordered)
+                turns(seed, args.turn, ordered=ordered, totals=totals)
             else:
                 turns(seed, args.turn, project_max=attend)
             gc.collect()

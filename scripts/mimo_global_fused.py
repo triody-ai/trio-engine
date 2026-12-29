@@ -148,7 +148,7 @@ def shapes(rows):
                 yield 512, k
 
 
-def turns(seed, path, *, project_max=None, ordered=None, bk32=False):
+def turns(seed, path, *, project_max=None, ordered=None, bk32=False, totals=(471859, 524288)):
     import mimo_kv_bench as bench
 
     from trio_engine.kernels import mimo_odd_pv
@@ -166,7 +166,7 @@ def turns(seed, path, *, project_max=None, ordered=None, bk32=False):
         assert sum(not spec.window for spec in model.specs) == 9
         bench.emit(executor=f"{type(model).__module__}.{type(model).__name__}", seed=seed, source=native.__file__)
     pages, state = bench.allocate(model)
-    for total in (471859, 524288):
+    for total in totals:
         rows = list(replay(total))[-8:]
         run = session(bench, model, pages, state, rows, fused=ordered or project_max or fused)
         widths = [k for _, k in shapes(rows) for _ in range(9)]
