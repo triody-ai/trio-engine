@@ -120,3 +120,12 @@ inside the blue 60×60 rectangle in the original JPEG. A syntactically valid
 answer can miss every target. Report hits separately from valid outputs.
 The five images share a background and target height, so passing this check
 alone cannot establish accuracy on other desktops.
+
+Run the fixture check first. Add the pinned MiMo-V2.6-Flash-RL checkpoint
+on a GPU host to run all five independent generations on one loaded model.
+
+```sh
+bash bench/harness_replay/capture.sh "$TACO_DIR" "$TACO_TRACE" cf3953d792d179714f877518959f4a6582b96561
+python -m pytest -q bench/harness_replay/test_grounding.py -k 'not native'
+TRIO_MIMO="$CHECKPOINT" python -m pytest -q bench/harness_replay/test_grounding.py
+```
