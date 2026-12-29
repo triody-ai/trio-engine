@@ -342,3 +342,9 @@ whole-model runs requires #88 separately.
 PYTHONPATH=python python -m pytest -q tests/kernels/test_mimo_global_prefill.py
 PYTHONPATH=python python scripts/mimo_global_live_bench.py
 ```
+
+## Experimental tail chunks
+
+[Unaligned tails](tails.md) reports a separate single-layer screen and
+provides a two-seed replay. The experiment leaves the dispatch table and
+all measurements above unchanged.

@@ -196,8 +196,12 @@ def normalize(scores):
 
 def project(q, k):
     """Align QK writes. Preserve the unpadded BF16 contraction order on B300."""
+    return _project(q, k, align=len(q) in (160, 512))
+
+
+def _project(q, k, *, align):
     width = len(k)
-    if len(q) in (160, 512) and width >= 32_000 and width % 8:
+    if align and width >= 32_000 and width % 8:
         if width % 2:
             k = torch.nn.functional.pad(k, (0, 0, 0, -width % 8))
             # Pair each group of eight with zeros. Direct alignment changes

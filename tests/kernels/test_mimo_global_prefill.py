@@ -166,3 +166,28 @@ def test_causal_tail_crosses_thread_block(rows, width):
     expected = scaled.softmax(-1, dtype=torch.float32).to(scores)
     assert normalize(scores) is scores
     assert torch.equal(scores.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("q", [128, 160, 161, 162, 163, 295, 510, 512])
+@pytest.mark.parametrize("n", [31999, 32000, 32001, 32002])
+def test_tail_alignment_is_experimental(q, n):
+    from trio_engine.kernels import mimo_global
+
+    x = torch.empty((q, 4, 16, 192), device="meta", dtype=torch.bfloat16)
+    k = x.new_empty((n, 1280))[:, :768]
+    pitch = n + (-n % (8 if n % 2 else 16) if n >= 32000 and n % 8 else 0)
+    assert mimo_global.project(x, k).stride(1) == (pitch if q in (160, 512) else n)
+    assert mimo_global._project(x, k, align=True).stride(1) == pitch
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q,n", [(161, 32001), (162, 32003), (163, 32005), (292, 32002), (292, 32063)])
+def test_aligned_tail(q, n, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    from mimo_global_tail_bench import layer
+
+    run = layer(q, n)
+    run(False)
+    run(True)
