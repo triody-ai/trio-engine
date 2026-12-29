@@ -144,9 +144,9 @@ ROWS = (
         lambda: pipelines.llm("lm", "encoder"),
         curl=CHAT,
         names=("mimo-v2.6-flash-rl",),
-        extra=("vllm", "mimo"),
+        extra=("torchaudio", "mimo"),
         server="mimo",
-        sessions=2,
+        sessions=1,
     ),
     Row(
         "nemotron",

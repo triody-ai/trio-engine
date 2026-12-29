@@ -45,12 +45,12 @@ engine speedup.
 
 ## Measure inference
 
-The clean branch currently lacks the native multimodal worker
-([#83](https://github.com/triody-ai/trio-engine/issues/83)). The following
-command requires Trio's NativeExecutor, Encoders and the projection probe.
-It fails closed when they are absent. Use the environment for that native
-revision, including a compatible tokenizer with encode and offsets support
-(tested API with tokenizers 0.22.2).
+Install the [native MiMo service](../../docs/cookbook/mimo-flash.md) dependencies.
+The replay uses the same encoder, native executor and 512-token batches.
+One opaque session identity is valid for one replay. Each cut submits its
+entire recorded prompt. A mismatch with the previous prompt and generated
+IDs rebuilds the stream. This measures potential retained-session reuse.
+Anonymous chat requests start a new stream for every call.
 
 ```sh
 python bench/harness_replay/replay.py "$TACO_TRACE" --native "$CHECKPOINT" --context 32768
@@ -84,3 +84,25 @@ adaptive rescheduling during inference.
 The scripted timings, tone and desktop are controlled test inputs. Calibration
 on held-out real sessions and multi-client loads remain open in
 [#79](https://github.com/triody-ai/trio-engine/issues/79).
+
+## Compare natural first-sample silence
+
+Run the original replay first. Repeat with the same trace, checkpoint and
+settings in a fresh process.
+
+```sh
+python bench/harness_replay/replay.py "$TACO_TRACE" --native "$CHECKPOINT" --context 32768 --live-eos
+```
+
+This variant replaces the hosted silence instructions and renders each
+recorded assistant `[]` as an empty assistant turn. It preserves the end
+marker, action history, user content and source file. The trace hash still
+identifies the original capture. Unrecognized silence rules raise an error.
+Without `--native`, the flag checks only the alternative rendering.
+
+Inspect `first_generated_id` on every cut. A scripted quiet cut earns a
+match only for a confirmed first `<|im_end|>` (151645), one generated token,
+a normal stop and no text. `silent_matches` counts these matches.
+`silent_on_action` counts first-sample quiet stops on required actions.
+Check every action against its original DSL and compare the next cut's KV
+reuse and latency. The model still chooses each token by greedy sampling.

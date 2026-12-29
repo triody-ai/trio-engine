@@ -22,10 +22,20 @@ REVISION = "9ab15d2b55a7c40b0886b26ca22ef3b52f1d9f92"
 IMAGE = "<|vision_start|><|image_pad|><|vision_end|>"
 AUDIO = "<|mimo_audio_start|><|audio_pad|><|mimo_audio_end|>"
 END = "<|im_end|>"
+IM_END_ID = 151645
 ANSWER = "<|im_start|>assistant\n<think></think>"
 RATE = 16_000
 MAX_PCM = RATE * 2 * 30
 MAX_IMAGE_BYTES = 8 << 20
+
+
+def media_limits(context):
+    # Preserve the original 32K envelope. Longer live windows carry one
+    # independent 1024 x 662 image and one short WAV per observation.
+    if context <= 32768:
+        return {"image": 48, "audio": 24}
+    frames = min(384, context // 672)
+    return {"image": frames, "audio": frames}
 
 
 def decode(value, limit):
@@ -45,6 +55,22 @@ class Item:
     positions: int
 
 
+def image_grid(w, h, cap=8192):
+    """MiMo's 16x16 patches after 2x2 spatial merge, in width/height order."""
+    factor = max(1, 32 / min(h, w))
+    w, h = int(w * factor), int(h * factor)
+    a, b = round(w / 32), round(h / 32)
+    if a * b > cap:
+        scale = math.sqrt(cap / (w * h))
+        a, b = max(1, math.floor(w * scale)), max(1, math.floor(h * scale))
+    elif a * b < 8:
+        scale = math.sqrt(8 / (w * h))
+        a, b = math.ceil(w * scale), math.ceil(h * scale)
+    if a * b > cap:
+        raise ValueError("image does not fit patch budget")
+    return a, b
+
+
 def picture(ref):
     if not isinstance(ref, dict) or not isinstance(ref.get("url"), str):
         raise ValueError("expected image_url object")
@@ -61,17 +87,7 @@ def picture(ref):
             raise ValueError("invalid image size")
         # Match the official 16x16 patches and 2x2 spatial merge. Bound
         # previews before upload to the processor, never shrink the HD crop.
-        factor = max(1, 32 / min(h, w))
-        w, h = int(w * factor), int(h * factor)
-        a, b = round(w / 32), round(h / 32)
-        if a * b > cap:
-            scale = math.sqrt(cap / (w * h))
-            a, b = max(1, math.floor(w * scale)), max(1, math.floor(h * scale))
-        elif a * b < 8:
-            scale = math.sqrt(8 / (w * h))
-            a, b = math.ceil(w * scale), math.ceil(h * scale)
-        if a * b > cap:
-            raise ValueError("image does not fit patch budget")
+        a, b = image_grid(w, h, cap)
         img = source.convert("RGB")
         if img.size != (a * 32, b * 32) and cap < 8192:
             img = img.resize((a * 32, b * 32), Image.Resampling.BICUBIC)
@@ -109,6 +125,9 @@ def recording(ref):
 class Prompt:
     text: str = ""
     items: tuple[Item, ...] = ()
+    # Unexpanded ids belong to exactly this text. Concatenation invalidates
+    # them because BPE merges can cross an arbitrary text boundary.
+    token_ids: list[int] | None = None
 
     def __add__(self, other):
         return Prompt(self.text + other.text, self.items + other.items)
@@ -120,18 +139,53 @@ class Prompt:
             keys.setdefault(item.kind, []).append(item.key)
         return media, keys
 
-    def size(self, tokenizer):
+    def encode(self, tokenizer, previous=None):
         if len(self.text) > 1_000_000:
             raise ValueError("live context exhausted")
-        ids = tokenizer.encode(self.text, add_special_tokens=False).ids
+        if previous is not None and previous.token_ids and previous.items:
+            marker = IMAGE if previous.items[-1].kind == "image" else AUDIO
+            start = previous.text.rfind(marker)
+            if start >= 0 and self.text.startswith(previous.text[: start + len(marker)]):
+                split = self._boundary(tokenizer, previous, marker)
+                if split is not None:
+                    n, chars = split
+                    tail = tokenizer.encode(self.text[start + chars :], add_special_tokens=False)
+                    return previous.token_ids[:n] + tail.ids
+        return tokenizer.encode(self.text, add_special_tokens=False).ids
+
+    @staticmethod
+    def _boundary(tokenizer, previous, marker):
+        # The seam must be between two unmodified, atomic special tokens.
+        # A plain text prefix can merge with the next byte under BPE.
+        if not hasattr(tokenizer, "get_added_tokens_decoder") or tokenizer.encode_special_tokens:
+            return None
+        if tokenizer.truncation or tokenizer.padding:
+            return None
+        pad, end = ("<|image_pad|>", "<|vision_end|>") if marker == IMAGE else ("<|audio_pad|>", "<|mimo_audio_end|>")
+        added = tokenizer.get_added_tokens_decoder()
+        ids = [tokenizer.token_to_id(t) for t in (pad, end)]
+        for i in ids:
+            t = added.get(i)
+            if not t or not t.special or t.normalized or t.single_word or t.lstrip or t.rstrip:
+                return None
+        tokens = previous.token_ids
+        for i in range(len(tokens) - 2, -1, -1):
+            if tokens[i] == ids[0]:
+                if tokens[i + 1] == ids[1]:
+                    return i + 1, len(marker) - len(end)
+                break
+        return None
+
+    def size(self, tokenizer):
+        ids = self.token_ids if self.token_ids is not None else self.encode(tokenizer)
         return len(ids) + sum(item.positions - 1 for item in self.items)
 
-    def parts(self, parts, *, framed=False, live=False):
+    def parts(self, parts, *, framed=False, live=False, retained=None):
         if isinstance(parts, str):
             parts = [{"type": "text", "text": parts}]
-        if not isinstance(parts, list) or not parts or len(parts) > 128:
+        if not isinstance(parts, list) or not parts or len(parts) > (2048 if retained is not None else 128):
             raise ValueError("expected nonempty content")
-        out, pending = self, None
+        texts, items, pending = [self.text], list(self.items), None
         for part in parts:
             if not isinstance(part, dict):
                 raise ValueError("expected content objects")
@@ -144,19 +198,30 @@ class Prompt:
                     raise ValueError("invalid text or embedded media placeholder")
                 if not framed and ("<|im_start|>" in value or END in value):
                     raise ValueError("unexpected chat boundary")
-                out += Prompt(value)
+                texts.append(value)
+            elif kind == "media_ref" and retained is not None:
+                index = part.get("index")
+                if type(index) is not int or not 0 <= index < len(retained):
+                    raise ValueError("unknown retained media index")
+                item = retained[index]
+                texts.append(IMAGE if item.kind == "image" else AUDIO)
+                items.append(item)
             elif kind == "image_url" and pending is None:
-                out += Prompt(IMAGE, (picture(part.get("image_url")),))
+                texts.append(IMAGE)
+                items.append(picture(part.get("image_url")))
             elif kind == "input_audio" and not live:
-                out += Prompt(AUDIO, (recording(part.get("input_audio")),))
+                texts.append(AUDIO)
+                items.append(recording(part.get("input_audio")))
             elif kind == "audio" and live and pending is None:
-                pending, out = out, Prompt()
+                pending = Prompt("".join(texts), tuple(items))
+                texts, items = [], []
             else:
                 raise ValueError("unsupported or misplaced content part")
+        out = Prompt("".join(texts), tuple(items))
         return (out, None) if pending is None else (pending, out)
 
 
-def fragment(body, start, silent):
+def fragment(body, start, silent, *, retained=None):
     """Return (complete prompt, None) or prefix/suffix split at uncommitted PCM."""
     live = body.get("stream_audio") is True
     if not start:
@@ -171,7 +236,7 @@ def fragment(body, start, silent):
                 raise ValueError("expected chat role")
             role = msg["role"]
             prefix += Prompt(ANSWER if role == "assistant" else f"<|im_start|>{role}\n")
-            prefix, tail = prefix.parts(msg.get("content"), live=live and i == len(messages) - 1)
+            prefix, tail = prefix.parts(msg.get("content"), live=live and i == len(messages) - 1, retained=retained)
             suffix = END + (ANSWER if not silent and i == len(messages) - 1 else "")
             if tail is None:
                 prefix += Prompt(suffix)
@@ -180,3 +245,31 @@ def fragment(body, start, silent):
     if live and tail is None:
         raise ValueError("missing live audio marker")
     return prefix, tail
+
+
+def projection(body, previous, resample=None, *, pixels=None, tokenizer=None):
+    # Bound the work before opening any new images. References carry no bytes.
+    fresh = 0
+    messages = body.get("messages")
+    if not isinstance(messages, list) or len(messages) > 128:
+        raise ValueError("expected chat messages")
+    for message in messages:
+        if isinstance(message, dict) and isinstance(parts := message.get("content"), list):
+            fresh += sum(isinstance(p, dict) and p.get("type") in ("image_url", "input_audio") for p in parts)
+    if fresh > 128:
+        raise ValueError("too many new attachments")
+    history = previous if isinstance(previous, Prompt) else None
+    prompt, _ = fragment(body, True, False, retained=history.items if history is not None else previous)
+
+    # V1 resamples before even checking its media cache. Do it once per
+    # new recording in this CPU worker. UUIDs still identify the source PCM.
+    def prepare(item):
+        if item.kind == "image" and pixels is not None and isinstance(item.value, Image.Image):
+            return Item(item.kind, item.key, pixels(item.value), item.positions)
+        if item.kind != "audio" or resample is None or item.value[1] == 24000:
+            return item
+        samples, rate = item.value
+        return Item(item.kind, item.key, (resample(samples, orig_sr=rate), 24000), item.positions)
+
+    ids = prompt.encode(tokenizer, history) if tokenizer is not None else None
+    return Prompt(prompt.text, tuple(map(prepare, prompt.items)), ids)

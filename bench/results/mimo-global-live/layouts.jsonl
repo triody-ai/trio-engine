@@ -1,0 +1,163 @@
+{"experiment": "even", "k": 32762, "q": 160, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32764, "q": 160, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32766, "q": 160, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32768, "q": 160, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 65534, "q": 160, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32762, "q": 512, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32764, "q": 512, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32766, "q": 512, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32768, "q": 512, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 65534, "q": 512, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32762, "q": 160, "seed": 831, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32764, "q": 160, "seed": 831, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32766, "q": 160, "seed": 831, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32768, "q": 160, "seed": 831, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 65534, "q": 160, "seed": 831, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32762, "q": 512, "seed": 831, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32764, "q": 512, "seed": 831, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32766, "q": 512, "seed": 831, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32768, "q": 512, "seed": 831, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 65534, "q": 512, "seed": 831, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32762, "q": 160, "seed": 1729, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32764, "q": 160, "seed": 1729, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32766, "q": 160, "seed": 1729, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32768, "q": 160, "seed": 1729, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 65534, "q": 160, "seed": 1729, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32762, "q": 512, "seed": 1729, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32764, "q": 512, "seed": 1729, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32766, "q": 512, "seed": 1729, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32768, "q": 512, "seed": 1729, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 65534, "q": 512, "seed": 1729, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32762, "q": 160, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32764, "q": 160, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32766, "q": 160, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32768, "q": 160, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 65534, "q": 160, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32762, "q": 512, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32764, "q": 512, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32766, "q": 512, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 32768, "q": 512, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 65534, "q": 512, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 163670, "q": 512, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 163670, "q": 512, "seed": 831, "ms": {"0": [39.1628, 39.1505, 39.1483, 39.1467, 39.1495], "1": [31.7319, 31.7222, 31.7178, 31.7233, 31.7169]}}
+{"experiment": "even", "k": 163670, "q": 512, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 163830, "q": 160, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 163830, "q": 160, "seed": 831, "ms": {"0": [14.4948, 14.4724, 14.4922, 14.4714, 14.4747], "1": [12.063, 11.8697, 11.8704, 11.8636, 11.8551]}}
+{"experiment": "even", "k": 163830, "q": 160, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 524278, "q": 160, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 524278, "q": 160, "seed": 831, "ms": {"0": [43.3388, 43.3828, 43.3078, 43.3512, 43.32], "1": [36.6378, 36.5908, 36.5947, 36.6054, 36.5835]}}
+{"experiment": "even", "k": 524278, "q": 160, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 524118, "q": 512, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 524118, "q": 512, "seed": 831, "ms": {"0": [125.4567, 125.508, 125.5207, 125.4739, 125.47], "1": [101.6407, 101.6111, 101.6156, 101.6416, 101.6114]}}
+{"experiment": "even", "k": 524118, "q": 512, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 471690, "q": 512, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 471690, "q": 512, "seed": 831, "ms": {"0": [112.5221, 112.5327, 112.5313, 112.5246, 112.6791], "1": [90.3406, 90.3372, 90.3581, 90.2893, 90.3445]}}
+{"experiment": "even", "k": 471690, "q": 512, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 471692, "q": 160, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 471692, "q": 160, "seed": 831, "ms": {"0": [39.5205, 39.5278, 39.5273, 39.523, 39.5103], "1": [33.2698, 33.2556, 33.2712, 33.2572, 33.2687]}}
+{"experiment": "even", "k": 471692, "q": 160, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 524286, "q": 512, "seed": 831, "stress": false, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "even", "k": 524286, "q": 512, "seed": 831, "ms": {"0": [123.3777, 123.4118, 123.4342, 123.4349, 123.4192], "1": [98.7567, 98.742, 98.7094, 98.7923, 98.7126]}}
+{"experiment": "even", "k": 524286, "q": 512, "seed": 1729, "stress": true, "qk": 0, "soft": 0, "pv": 0, "finite": true}
+{"experiment": "pv", "q": 1, "k": 524279, "pitch": 0, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 16384, "1": 16384, "2": 16384}, "times": {"0": [20.6618, 20.8848, 20.6424, 20.6444, 20.6458], "1": [20.66, 20.6369, 20.667, 20.6472, 20.6361], "2": [20.6413, 20.6553, 20.6496, 20.6305, 20.6195]}}
+{"experiment": "pv", "q": 1, "k": 524279, "pitch": 0, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 16384, "1": 16384, "2": 16384}, "times": {"0": [20.6449], "1": [20.6434], "2": [20.6189]}}
+{"experiment": "pv", "q": 37, "k": 6546, "pitch": 0, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 31608320, "1": 1212416, "2": 1212416}, "times": {"0": [0.1221, 0.1237, 0.1185, 0.117, 0.1224], "1": [0.1178, 0.0942, 0.0977, 0.0923, 0.0944], "2": [0.1065, 0.0881, 0.0931, 0.0854, 0.0829]}}
+{"experiment": "pv", "q": 37, "k": 6546, "pitch": 0, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 31608320, "1": 1212416, "2": 1212416}, "times": {"0": [0.1191], "1": [0.1036], "2": [0.0918]}}
+{"experiment": "pv", "q": 129, "k": 524287, "pitch": 0, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 8659156992, "1": 4227072, "2": 4227072}, "times": {"0": [26.6807, 26.6872, 26.678, 26.6779, 26.6861], "1": [17.306, 17.2875, 17.2856, 17.2672, 17.2744], "2": [17.2859, 17.2726, 17.2655, 17.2634, 17.2735]}}
+{"experiment": "pv", "q": 129, "k": 524287, "pitch": 0, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 8659156992, "1": 4227072, "2": 4227072}, "times": {"0": [26.6934], "1": [17.3083], "2": [17.2782]}}
+{"experiment": "pv", "q": 160, "k": 32489, "pitch": 0, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 667996160, "1": 5242880, "2": 5242880}, "times": {"0": [2.2364, 2.2361, 2.2369, 2.2368, 2.2343], "1": [1.4773, 1.4685, 1.4702, 1.4629, 1.4637], "2": [1.4642, 1.4592, 1.4543, 1.4549, 1.4551]}}
+{"experiment": "pv", "q": 160, "k": 32489, "pitch": 0, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 667996160, "1": 5242880, "2": 5242880}, "times": {"0": [2.2353], "1": [1.4758], "2": [1.4629]}}
+{"experiment": "pv", "q": 512, "k": 32329, "pitch": 0, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 2127101952, "1": 16777216, "2": 16777216}, "times": {"0": [4.4942, 4.4953, 4.4962, 4.497, 4.4965], "1": [2.0414, 2.0216, 2.0311, 2.0272, 2.0337], "2": [2.0277, 2.0175, 2.0154, 2.02, 2.0146]}}
+{"experiment": "pv", "q": 512, "k": 32329, "pitch": 0, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 2127101952, "1": 16777216, "2": 16777216}, "times": {"0": [4.5065], "1": [2.0316], "2": [2.0239]}}
+{"experiment": "pv", "q": 512, "k": 163670, "pitch": 0, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 10735321088, "1": 16777216, "2": 16777216}, "times": {"0": [16.9292, 16.9356, 16.9366, 16.924, 16.921], "1": [5.2004, 5.1919, 5.19, 5.1888, 5.1885], "2": [5.1859, 5.1811, 5.1788, 5.1797, 5.1745]}}
+{"experiment": "pv", "q": 512, "k": 163670, "pitch": 0, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 10735321088, "1": 16777216, "2": 16777216}, "times": {"0": [16.9301], "1": [5.2001], "2": [5.1843]}}
+{"experiment": "pv", "q": 512, "k": 163670, "pitch": 2, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 10735321088, "1": 16777216, "2": 16777216}, "times": {"0": [16.9304, 16.9275, 16.9276, 16.951, 16.9226], "1": [5.2047, 5.1899, 5.1943, 5.1988, 5.1887], "2": [5.1941, 5.1862, 5.1845, 5.1812, 5.1802]}}
+{"experiment": "pv", "q": 512, "k": 163670, "pitch": 2, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 10735321088, "1": 16777216, "2": 16777216}, "times": {"0": [16.9383], "1": [5.199], "2": [5.1839]}}
+{"experiment": "pv", "q": 160, "k": 163830, "pitch": 0, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 3357859840, "1": 5242880, "2": 5242880}, "times": {"0": [6.9173, 6.922, 6.9105, 6.9125, 6.9125], "1": [2.9986, 2.9902, 2.9859, 2.9823, 2.9864], "2": [2.9855, 2.9785, 2.9759, 2.978, 2.9736]}}
+{"experiment": "pv", "q": 160, "k": 163830, "pitch": 0, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 3357859840, "1": 5242880, "2": 5242880}, "times": {"0": [6.9227], "1": [3.0045], "2": [2.9855]}}
+{"experiment": "pv", "q": 160, "k": 163830, "pitch": 2, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 3357859840, "1": 5242880, "2": 5242880}, "times": {"0": [6.9176, 6.9225, 6.9284, 6.9174, 6.9146], "1": [2.9512, 2.9423, 2.9561, 2.9385, 2.9372], "2": [2.9362, 2.9359, 2.934, 2.9312, 2.9283]}}
+{"experiment": "pv", "q": 160, "k": 163830, "pitch": 2, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 3357859840, "1": 5242880, "2": 5242880}, "times": {"0": [6.921], "1": [2.9513], "2": [2.9358]}}
+{"experiment": "pv", "q": 512, "k": 471689, "pitch": 0, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 30920998912, "1": 16777216, "2": 16777216}, "times": {"0": [64.0102, 64.0224, 64.0453, 64.0679, 64.0255], "1": [30.1539, 30.1508, 30.1517, 30.1358, 30.1293], "2": [30.1344, 30.1355, 30.1395, 30.1256, 30.1267]}}
+{"experiment": "pv", "q": 512, "k": 471689, "pitch": 0, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 30920998912, "1": 16777216, "2": 16777216}, "times": {"0": [64.0405], "1": [30.1429], "2": [30.118]}}
+{"experiment": "pv", "q": 160, "k": 471849, "pitch": 0, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 9666088960, "1": 5242880, "2": 5242880}, "times": {"0": [35.0598, 35.0575, 35.0565, 35.0588, 35.0635], "1": [24.4964, 24.4933, 24.4813, 24.4908, 24.4873], "2": [24.4755, 24.4629, 24.4629, 24.4741, 24.4715]}}
+{"experiment": "pv", "q": 160, "k": 471849, "pitch": 0, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 9666088960, "1": 5242880, "2": 5242880}, "times": {"0": [35.0671], "1": [24.5033], "2": [24.4863]}}
+{"experiment": "pv", "q": 512, "k": 524118, "pitch": 0, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 34357641216, "1": 16777216, "2": 16777216}, "times": {"0": [54.2148, 54.2114, 54.2404, 54.2221, 54.2181], "1": [16.6075, 16.5887, 16.5945, 16.5815, 16.5789], "2": [16.5732, 16.5882, 16.5703, 16.571, 16.5638]}}
+{"experiment": "pv", "q": 512, "k": 524118, "pitch": 0, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 34357641216, "1": 16777216, "2": 16777216}, "times": {"0": [54.2324], "1": [16.6068], "2": [16.5932]}}
+{"experiment": "pv", "q": 512, "k": 524118, "pitch": 2, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 34357641216, "1": 16777216, "2": 16777216}, "times": {"0": [54.4478, 54.4575, 54.4476, 54.4428, 54.4582], "1": [16.7028, 16.6956, 16.6973, 16.6917, 16.6924], "2": [16.6916, 16.6895, 16.6841, 16.6867, 16.6864]}}
+{"experiment": "pv", "q": 512, "k": 524118, "pitch": 2, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 34357641216, "1": 16777216, "2": 16777216}, "times": {"0": [54.4565], "1": [16.7132], "2": [16.6893]}}
+{"experiment": "pv", "q": 160, "k": 524278, "pitch": 0, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 10739834880, "1": 5242880, "2": 5242880}, "times": {"0": [20.9243, 20.9152, 20.9207, 20.9225, 20.9149], "1": [9.1688, 9.1668, 9.1611, 9.1599, 9.1577], "2": [9.1482, 9.1479, 9.1552, 9.1442, 9.1454]}}
+{"experiment": "pv", "q": 160, "k": 524278, "pitch": 0, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 10739834880, "1": 5242880, "2": 5242880}, "times": {"0": [20.9197], "1": [9.1669], "2": [9.1486]}}
+{"experiment": "pv", "q": 160, "k": 524278, "pitch": 2, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 10739834880, "1": 5242880, "2": 5242880}, "times": {"0": [20.9308, 20.9201, 20.9074, 20.913, 20.9116], "1": [8.9921, 8.9969, 8.9717, 8.9796, 8.9878], "2": [8.9875, 8.9719, 8.968, 8.9704, 8.9694]}}
+{"experiment": "pv", "q": 160, "k": 524278, "pitch": 2, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 10739834880, "1": 5242880, "2": 5242880}, "times": {"0": [20.9277], "1": [8.9899], "2": [8.9829]}}
+{"experiment": "pv", "q": 512, "k": 524288, "pitch": 0, "seed": 831, "stress": false, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 34368126976, "1": 16777216, "2": 16777216}, "times": {"0": [44.6561, 44.2281, 44.6747, 44.1957, 44.15], "1": [5.6747, 5.6897, 5.7021, 5.6795, 5.663], "2": [5.6855, 5.6642, 5.6868, 5.7043, 5.6672]}}
+{"experiment": "pv", "q": 512, "k": 524288, "pitch": 0, "seed": 1729, "stress": true, "neq": {"0": 0, "1": 0, "2": 0}, "peak": {"0": 34368126976, "1": 16777216, "2": 16777216}, "times": {"0": [44.3292], "1": [5.6774], "2": [5.6888]}}
+{"experiment": "shift", "k": 16385, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 16385, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 20479, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 20479, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32329, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32329, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32765, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32765, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32767, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32767, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32769, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32769, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32771, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32771, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32773, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32773, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32775, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32775, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 65535, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 65535, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 16385, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 16385, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 20479, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 20479, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32329, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32329, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32765, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32765, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32767, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32767, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32769, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32769, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32771, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32771, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32773, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32773, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32775, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32775, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 65535, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 65535, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32329, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32329, "q": 512, "ms_shift": {"0": [8.4372, 8.4241, 8.41, 8.4154, 8.4121], "1": [5.4814, 5.4827, 5.4865, 5.4811, 5.48]}}
+{"experiment": "shift", "k": 32329, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32489, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 32489, "q": 160, "ms_shift": {"0": [3.6117, 3.4968, 3.4931, 3.4919, 3.4904], "1": [2.6816, 2.6705, 2.6732, 2.6695, 2.6723]}}
+{"experiment": "shift", "k": 32489, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 163671, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 163671, "q": 512, "ms_shift": {"0": [41.0854, 41.0488, 41.0492, 41.0504, 41.0423], "1": [26.7444, 26.7396, 26.7468, 26.7382, 26.7498]}}
+{"experiment": "shift", "k": 163671, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 471849, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 471849, "q": 160, "ms_shift": {"0": [52.6079, 52.4942, 52.4991, 52.4956, 52.4612], "1": [41.1964, 41.2046, 41.2201, 41.2446, 41.1926]}}
+{"experiment": "shift", "k": 471849, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 471689, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 471689, "q": 512, "ms_shift": {"0": [119.1017, 119.1801, 119.0692, 119.1373, 119.062], "1": [76.4416, 76.4223, 76.4127, 76.3255, 76.5583]}}
+{"experiment": "shift", "k": 471689, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 524277, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 524277, "q": 160, "ms_shift": {"0": [56.2655, 56.2436, 56.2102, 56.2371, 56.2423], "1": [45.8589, 45.87, 45.8589, 45.8711, 45.8403]}}
+{"experiment": "shift", "k": 524277, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 524283, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 524283, "q": 512, "ms_shift": {"0": [129.1795, 129.149, 129.1515, 129.0989, 129.2118], "1": [85.7425, 85.7063, 86.1807, 85.6978, 85.6302]}}
+{"experiment": "shift", "k": 524283, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 524287, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 524287, "q": 512, "ms_shift": {"0": [127.9743, 127.982, 127.9352, 127.9656, 127.9357], "1": [83.7242, 83.6449, 84.0069, 83.3306, 83.2276]}}
+{"experiment": "shift", "k": 524287, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 524118, "q": 512, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 524118, "q": 512, "ms_shift": {"0": [88.1435, 87.8672, 87.8573, 87.8987, 87.9088], "1": [62.6989, 62.6664, 62.7321, 62.7046, 62.7045]}}
+{"experiment": "shift", "k": 524118, "q": 512, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 524278, "q": 160, "seed": 831, "stress": false, "shift": [0, 0, 0], "finite": true}
+{"experiment": "shift", "k": 524278, "q": 160, "ms_shift": {"0": [31.8102, 31.6312, 31.609, 31.6083, 31.5888], "1": [24.3319, 24.2639, 24.3219, 24.287, 24.2726]}}
+{"experiment": "shift", "k": 524278, "q": 160, "seed": 1729, "stress": true, "shift": [0, 0, 0], "finite": true}

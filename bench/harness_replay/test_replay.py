@@ -98,7 +98,7 @@ def test_bad_trace(tmp_path, fault):
 
 
 def test_no_external_worker(monkeypatch):
-    monkeypatch.setitem(sys.modules, "trio_engine.models.mimo_live", None)
+    monkeypatch.setitem(sys.modules, "trio_engine.mimo_live", None)
     with pytest.raises(SystemExit, match="Native Trio MiMo worker unavailable"):
         native(Path("/missing"), 8192)
 
@@ -122,16 +122,16 @@ class CPUStub:
 
     def __init__(self):
         self.stats = {}
-        self.model = SimpleNamespace(c={"vocab_size": 256})
+        self.model = SimpleNamespace(c={"vocab_size": 256}, tpp=4)
         self.tokenizer = self
         self.inputs = []
 
     def encode(self, text, add_special_tokens):
         return SimpleNamespace(ids=list(text.encode("ascii")), offsets=[(i, i + 1) for i in range(len(text))])
 
-    async def generate(self, text, media, keys, *, limit, request_id, probe):
+    async def generate(self, text, media, keys, *, limit, request_id, owner):
         self.inputs.append(text)
-        probe.advance(self.encode(text, False).ids, 4)
+        self.tokens = self.encode(text, False).ids + [1, 2]
         self.stats[request_id] = dict(
             prompt_tokens=len(text),
             cached_tokens=4 if request_id == "3" else 0,
@@ -169,3 +169,36 @@ def test_taco_trace():
     assert rows[8]["images"] == rows[7]["images"] + [(1334, 864)]
     assert [r["epoch"] for r in rows[-3:]] == [2, 3, 3]
     assert rows[-1]["trigger"] == {"computer": 1}
+
+
+def test_live_eos_rewrites_only_the_silence_contract(tmp_path):
+    path = miniature(tmp_path / "eos.gz")
+    trace, _, _ = load(path)
+    for cut in trace["cuts"]:
+        cut["messages"][0]["content"] = "空回复必须用 [] 表示。无需操作只输出 []。静默只写 []。"
+    trace["cuts"][1]["messages"][2]["content"] = "[]"
+    trace["cuts"][1]["messages"][-1]["content"].append(dict(type="text", text="literal []"))
+    path.write_bytes(gzip.compress(json.dumps(trace).encode()))
+
+    class Quiet(CPUStub):
+        def encode(self, text, add_special_tokens):
+            return super().encode("x" * len(text), add_special_tokens)
+
+        async def generate(self, text, media, keys, *, limit, request_id, owner):
+            async for _ in super().generate(text, media, keys, limit=limit, request_id=request_id, owner=owner):
+                pass
+            self.tokens = self.tokens[:-2] + [151645]
+            stats = self.stats[request_id]
+            stats.update(generated_tokens=1, finish_reason="stop", decode_ms=0)
+            if request_id != "5":
+                stats["first_eos_id"] = 151645
+            yield "", 1
+
+    worker = Quiet()
+    result = asyncio.run(replay(path, worker, live_eos=True))
+    assert result["live_eos"] and result["silent_on_action"] == 1
+    assert [row["exact_match"] for row in result["cuts"]] == [False, True, False]
+    assert "只输出 []" not in worker.inputs[0] and "空回复必须用 []" not in worker.inputs[0]
+    assert "<|im_start|>assistant\n<think></think><|im_end|>" in worker.inputs[1]
+    assert "literal []" in worker.inputs[1]
+    assert load(path)[0] == trace

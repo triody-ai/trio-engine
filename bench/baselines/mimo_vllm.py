@@ -1,9 +1,4 @@
-"""MiMo-V2.6-Flash-RL execution for Trio's live sessions.
-
-Trio owns the conversation, admission of new inputs and interruptions. The
-optional vLLM V1 executor owns tensor parallelism, MXFP4 experts, encoders and
-paged KV. Reuse full prefix blocks and content-addressed media independently.
-"""
+"""Standalone vLLM baseline for comparison only. Never imported by the Trio service."""
 
 from __future__ import annotations
 

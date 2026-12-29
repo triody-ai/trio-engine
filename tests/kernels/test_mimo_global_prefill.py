@@ -1,0 +1,496 @@
+"""Compare all MiMo global attention rows with the native BF16 path."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from trio_engine.models import mimo_native as mimo
+
+B300 = (
+    torch.__version__ == "2.14.0+cu130" and torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)
+)
+
+
+def spec(window=0):
+    return SimpleNamespace(dim=192, groups=4, heads=64, value_dim=128, window=window)
+
+
+@pytest.mark.parametrize(
+    "q,n,expected",
+    [
+        (1, 524288, False),
+        (127, 524288, False),
+        (513, 524288, False),
+        (512, 16383, False),
+        (512, 524289, False),
+        (160, 524278, True),
+        (512, 524118, True),
+    ],
+)
+def test_causal_dispatch(q, n, expected, monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    monkeypatch.delenv("TRIO_REFERENCE_KERNELS", raising=False)
+    monkeypatch.setattr(torch, "__version__", "2.14.0+cu130")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 3))
+    raw = torch.empty((q, 64, 192), device="meta", dtype=torch.bfloat16)
+    x = FakeTensor(FakeTensorMode(), raw, torch.device("cuda:0"))
+    assert mimo._use_global_prefill(spec(), x, n, None) == expected
+    monkeypatch.setenv("TRIO_REFERENCE_KERNELS", "1")
+    assert not mimo._use_global_prefill(spec(), x, n, None)
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize(
+    "q,n",
+    [
+        (128, 16384),
+        (129, 32767),
+        (160, 32489),
+        (512, 32329),
+        (160, 32771),
+        (512, 32773),
+        (160, 32775),
+        (512, 32770),
+        (160, 32772),
+        (160, 65534),
+    ],
+)
+def test_causal_prefill_matches_bf16(q, n, monkeypatch):
+    random = torch.Generator(device="cuda").manual_seed(91)
+    x = torch.randn((q, 64, 192), device="cuda", dtype=torch.bfloat16, generator=random)
+    kv = torch.randn((n, 1280), device="cuda", dtype=x.dtype, generator=random)
+    mask = torch.arange(n, device=x.device)[None, :] > torch.arange(n - q, n, device=x.device)[:, None]
+    monkeypatch.setenv("TRIO_REFERENCE_KERNELS", "1")
+    ref = mimo._attend(x, kv, spec(), mask, None)
+    monkeypatch.delenv("TRIO_REFERENCE_KERNELS")
+    assert mimo._use_global_prefill(spec(), x, n, None)
+    assert not mimo._use_global_prefill(spec(128), x, n, None)
+    assert not mimo._use_global_prefill(spec(), x, n, torch.tensor(0))
+    from trio_engine.kernels import mimo_global
+
+    with torch.cuda.device(x.device):
+        assert mimo_global._compile(x.device) is not None
+    actual = mimo._attend(x, kv, spec(), mask, None)
+    assert torch.equal(ref.view(torch.uint8), actual.view(torch.uint8))
+    if q in (160, 512):
+        # Adversarial cancellation exposes changes in BF16 contraction order.
+        x[..., 0] = x[..., 127] = 256.0
+        kv[:, :768:192] = 256.0
+        kv[:, 127:768:192] = -256.0
+        key = kv[:, :768]
+        expected = torch.einsum("thrd,khd->hrtk", x.view(q, 4, 16, 192), key.view(-1, 4, 192))
+        scores = mimo_global.project(x.view(q, 4, 16, 192), key)
+        pad = -n % (8 if n % 2 else 16)
+        assert scores.stride(1) == n + pad
+        if n % 2 == 0:
+            scores = scores.as_strided((64, q, n + pad), scores.stride())[..., pad:]
+        assert torch.equal(expected.flatten(0, 1).view(torch.int16), scores.view(torch.int16))
+        monkeypatch.setenv("TRIO_REFERENCE_KERNELS", "1")
+        ref = mimo._attend(x, kv, spec(), mask, None)
+        monkeypatch.delenv("TRIO_REFERENCE_KERNELS")
+        actual = mimo._attend(x, kv, spec(), mask, None)
+        assert torch.equal(ref.view(torch.uint8), actual.view(torch.uint8))
+
+
+def test_reference_fallback_when_nvrtc_is_missing(monkeypatch):
+    from trio_engine.kernels import mimo_global
+
+    x = torch.randn((2, 64, 192), dtype=torch.bfloat16)
+    kv = torch.randn((8, 1280), dtype=x.dtype)
+    mask = torch.arange(len(kv))[None, :] > torch.arange(len(kv) - len(x), len(kv))[:, None]
+    ref = mimo._attend(x, kv, spec(), mask, None)
+    monkeypatch.setattr(mimo, "_use_global_prefill", lambda *_: True)
+    monkeypatch.setattr(mimo_global, "available", lambda _: False)
+    monkeypatch.setattr(mimo_global, "project", lambda *_: pytest.fail("allocated scores twice"))
+    assert torch.equal(ref, mimo._attend(x, kv, spec(), mask, None))
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+def test_normalization_rounding():
+    from trio_engine.kernels.mimo_global import normalize
+
+    widths = [
+        16384,
+        16385,
+        16386,
+        16387,
+        17407,
+        17408,
+        17409,
+        18432,
+        19457,
+        20479,
+        20480,
+        20500,
+        32329,
+        32489,
+        163670,
+        163830,
+        471689,
+        471849,
+        524118,
+        524278,
+        524287,
+        524288,
+    ]
+    generator = torch.Generator(device="cuda").manual_seed(831)
+    for scale in (0, 14, 80, 2000):
+        for i, width in enumerate(widths):
+            rows = (1, 7, 13, 16, 33)[i % 5]
+            scores = torch.randn((4, rows, width), device="cuda", dtype=torch.bfloat16, generator=generator)
+            scores.mul_(scale)
+            if scale == 80:
+                scores[:, ::2, 3::8] = -torch.inf
+            scaled = scores * (192**-0.5)
+            scaled[:, :, -rows:].masked_fill_(
+                torch.ones((rows, rows), dtype=torch.bool, device=scores.device).triu_(1), -torch.inf
+            )
+            expected = scaled.softmax(-1, dtype=torch.float32).to(scores)
+            assert normalize(scores) is scores
+            assert torch.equal(scores.view(torch.int16), expected.view(torch.int16)), (width, rows, scale)
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("rows,width", [(255, 16384), (256, 16385), (257, 16386), (511, 16387), (512, 17407)])
+def test_causal_tail_crosses_thread_block(rows, width):
+    from trio_engine.kernels.mimo_global import normalize
+
+    generator = torch.Generator(device="cuda").manual_seed(2718)
+    scores = torch.randn((1, rows, width), generator=generator, device="cuda", dtype=torch.bfloat16)
+    scores[:, :, -1] = 256.0
+    scaled = scores * (192**-0.5)
+    future = torch.ones((rows, rows), dtype=torch.bool, device="cuda").triu_(1)
+    scaled[:, :, -rows:].masked_fill_(future, -torch.inf)
+    expected = scaled.softmax(-1, dtype=torch.float32).to(scores)
+    assert normalize(scores) is scores
+    assert torch.equal(scores.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("q", [128, 160, 161, 162, 163, 295, 510, 512])
+@pytest.mark.parametrize("n", [31999, 32000, 32001, 32002])
+def test_tail_alignment_is_experimental(q, n):
+    from trio_engine.kernels import mimo_global
+
+    x = torch.empty((q, 4, 16, 192), device="meta", dtype=torch.bfloat16)
+    k = x.new_empty((n, 1280))[:, :768]
+    pitch = n + (-n % (8 if n % 2 else 16) if n >= 32000 and n % 8 else 0)
+    assert mimo_global.project(x, k).stride(1) == (pitch if q in (160, 512) else n)
+    assert mimo_global._project(x, k, align=True).stride(1) == pitch
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q,n", [(161, 32001), (162, 32003), (163, 32005), (292, 32002), (292, 32063)])
+def test_aligned_tail(q, n, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    from mimo_global_tail_bench import layer
+
+    run = layer(q, n)
+    run(False)
+    run(True)
+
+
+@pytest.fixture
+def growth(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import mimo_global_growth
+
+    return mimo_global_growth
+
+
+@pytest.mark.parametrize(
+    "total,turns,chunks",
+    [
+        (471859, 657, 1241),
+        (524288, 729, 1378),
+        (471624, 657, 1240),
+        (471916, 658, 1241),
+        (521596, 728, 1372),
+        (522870, 729, 1375),
+    ],
+)
+def test_live_sequence(growth, total, turns, chunks):
+    rows = list(growth.replay(total))
+    assert len(rows) == turns and sum(1 + r.full for r in rows) == chunks
+    tails = [291, 294, 302, 305, 213, 89, 336, 249]
+    assert [r.q for r in rows[-8:]] == [tails[(t - 2) % 8] for t in range(turns - 7, turns + 1)]
+    assert rows[-1].k + rows[-1].samples == total
+
+    def request(model, pages, state, start, tokens):
+        return SimpleNamespace(start=start, tokens=tokens, sample=True)
+
+    model = SimpleNamespace(cfg=SimpleNamespace(eos=(151645,)))
+    steps = list(growth.steps(SimpleNamespace(request=request), model, [], [], rows[-8:]))
+    assert len(steps) == 46 and sum(s.sample for s in steps) == 39
+    assert sum(s.tokens[0] == 151645 for s in steps) == 8
+    assert [s.start + len(s.tokens) for s in steps if s.sample] == [
+        r.k + offset for r in rows[-8:] for offset in range(r.samples)
+    ]
+    assert all(a.start + len(a.tokens) == b.start for a, b in zip(steps, steps[1:]))
+    assert steps[-1].start + 1 == total - 1
+
+
+def test_unpadded_growth_keeps_one_prefix(growth):
+    rows = list(growth.replay(522870))
+    assert rows[1].append == 290
+    for end, turn in [(471624, 657), (471916, 658), (521596, 728), (522870, 729)]:
+        assert list(growth.replay(end)) == rows[:turn]
+        issued = list(growth.shapes(rows[turn - 8 : turn]))
+        assert len(issued) == 14 and sum(q == 512 and k % 2 for q, k in issued) == 6
+    assert (294, 517761) in issued
+    assert rows[-2].cap == 2048 and rows[-1].cap == 1420
+    assert rows[-1].k + 2048 > 524288
+
+
+@pytest.mark.parametrize("total", [471859, 524288, 522870])
+@pytest.mark.parametrize("arms", ["AH", "AK", "AKP"])
+def test_ordered_sampling_metadata(growth, total, arms, capsys):
+    import itertools
+    import json
+
+    for case in ("session", (294, 517761)):
+        growth.measure(831, total, case, arms, lambda arm: (0, 0))
+        records = [json.loads(s) for s in capsys.readouterr().out.splitlines()]
+        order = [r["arm"] for r in records]
+        if arms == "AKP":
+            reps = [tuple(r["arm"] for r in batch) for _, batch in itertools.groupby(records, key=lambda r: r["rep"])]
+            assert sorted(reps) == sorted(itertools.permutations(arms))
+        else:
+            assert "".join(order) == (arms + arms[::-1]) * 2 + arms
+        for r in records:
+            if total == 522870:
+                assert (r["fixture"], r["baseline"], r["last_turn"], r["last_cap"]) == ("unpadded", "A", 729, 1420)
+                assert r["sampling"] == ("scripted" if case == "session" else "none")
+            else:
+                assert set(r) == {"seed", "total", "case", "rep", "arm", "ms", "peak"}
+
+
+@pytest.mark.parametrize("n", [513, 514, 520, 527])
+def test_temporal_tile_hides_future_keys(growth, n):
+    pitch = n + (-n % (8 if n % 2 else 16) if n % 8 else 0)
+    lead = pitch - n if n % 2 == 0 else 0
+    storage = torch.full((2, 288, pitch), torch.nan, dtype=torch.bfloat16)
+    growth.mask_first_tile(storage[..., :n])
+    logical = storage[..., lead : lead + n]
+    cols = torch.arange(n)
+    logical.masked_fill_(cols > torch.arange(n - 288, n)[:, None], -torch.inf)
+    expected = cols > torch.arange(n - 512, n - 224)[:, None]
+    assert torch.equal(torch.isneginf(logical), expected.expand_as(logical))
+    assert storage.isnan().sum() == 2 * ((~expected).sum() + 288 * (pitch - n))
+
+
+@pytest.mark.parametrize(
+    "total,widths",
+    [(471859, [470247]), (524288, [520301, 521027, 521539, 522051, 523525, 524037])],
+)
+def test_fused_pv_uses_issued_odd_chunks(growth, total, widths):
+    import mimo_global_fused as trial
+
+    rows = list(growth.replay(total))[-8:]
+    assert list(trial.shapes(rows)) == [(512, k) for k in widths]
+    assert "stats[2*blockIdx.x+1] = sum;" in trial.source()
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q,n", [(160, 32001), (512, 32007), (512, 32031), (512, 32033)])
+def test_fused_pv_matches_probabilities_and_output(growth, q, n):
+    import mimo_global_fused as trial
+
+    run = trial.layer(q, n, bk32=q == 512)
+    run("A")
+    run("E")
+    if q == 512:
+        run("G")
+
+
+@pytest.mark.parametrize("q,n", [(512, 550), (512, 551), (305, 543), (336, 516)])
+def test_causal_block_maxima(growth, q, n):
+    import mimo_global_max as trial
+
+    pitch = n + (-n % (8 if n % 2 else 16) if q == 512 else 0)
+    storage = torch.full((2, q, pitch), 4096, dtype=torch.bfloat16)
+    lead = pitch - n if n % 2 == 0 else 0
+    logical = storage[..., lead : lead + n]
+    logical.fill_(-1536)
+    logical[..., -1] = torch.nan
+    future = torch.arange(n) > torch.arange(n - q, n)[:, None]
+    logical.masked_fill_(future, 32768)
+    scores = trial.logical(storage[..., :n])
+    assert scores.data_ptr() == logical.data_ptr()
+    tiles = torch.arange(0, n, 128)
+    visible = torch.arange(n - q, n)[:, None] >= tiles
+    part = torch.where(visible, -1536, -torch.inf).bfloat16().repeat(2, 1)
+    trial.check_max(scores, part)
+    part[0, -1] = 0
+    with pytest.raises(AssertionError):
+        trial.check_max(scores, part)
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q,n", [(512, 32006), (512, 32007), (305, 32015), (336, 32004)])
+def test_qk_block_max_matches_native(growth, q, n):
+    import mimo_global_max as trial
+
+    run = trial.layer(q, n)
+    run("A")
+    run("F")
+
+
+@pytest.mark.parametrize("total", [471859, 524288])
+def test_block_maxima_match_native_pitch_on_live_shapes(growth, total):
+    import mimo_global_max as trial
+
+    rows = list(growth.replay(total))[-8:]
+    shapes = list(growth.shapes(rows))
+    assert len(shapes) == 14 and sum(q == 512 for q, _ in shapes) == 7
+    for q, n in shapes:
+        x = torch.empty((q, 13568), dtype=torch.bfloat16, device="meta")[:, :12288].view(q, 4, 16, 192)
+        k = x.new_empty((n, 1280))[:, :768]
+        raw = trial.op.project(x, k)
+        scores = trial.logical(raw)
+        pad = -n % (8 if n % 2 else 16) if q == 512 and n % 8 else 0
+        assert scores.shape == (64, q, n)
+        assert scores.stride() == (q * (n + pad), n + pad, 1)
+        assert scores.storage_offset() == (0 if n % 2 else pad)
+
+
+@pytest.mark.parametrize("total", [471859, 524288, 471624, 471916, 521596, 522870])
+def test_ordered_launches_cover_live_rows(growth, total, monkeypatch):
+    import sys
+    from unittest.mock import MagicMock
+
+    import mimo_global_max as trial
+
+    kernels = SimpleNamespace(_stats=MagicMock(), _finish=MagicMock(), _output=MagicMock())
+    monkeypatch.setitem(sys.modules, "mimo_global_ordered", kernels)
+    rows = list(growth.replay(total))[-8:]
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda x: x.is_meta))
+    with torch.device("meta"):
+        for q, n in growth.shapes(rows):
+            x = torch.empty((q, 13568), dtype=torch.bfloat16)[:, :12288].view(q, 4, 16, 192)
+            k, v = x.new_empty((n, 1280)).split((768, 512), -1)
+            assert trial.ordered(x, k, v).shape == (q, 8192)
+            (grid,) = kernels._stats.__getitem__.call_args.args
+            args = kernels._stats.__getitem__.return_value.call_args.args
+            m, groups, odd, block = args[6:10]
+            assert m == 16 * q and odd == bool(n % 2)
+            assert grid[1:] == (32, 4) and args[2].shape == (64 * q, 32)
+            # Every query in a program must share the logical alignment of its first row.
+            mapped = set()
+            for p in range(grid[0]):
+                for j in range(block):
+                    row = (p // groups * block + j) * groups + p % groups
+                    if row < m:
+                        assert row * n % 4 == (p % groups) * n % 4 and row not in mapped
+                        mapped.add(row)
+            assert len(mapped) == m
+            assert kernels._output.__getitem__.call_args.args == (((m + block - 1) // block, 4),)
+        with pytest.raises(AssertionError):
+            trial.ordered(x[:89], k, v)
+    assert kernels._stats.__getitem__.call_count == kernels._finish.__getitem__.call_count == 28
+    assert kernels._output.__getitem__.call_count == 14
+
+
+def test_ordered_rounding_probe(growth):
+    import mimo_global_max as trial
+
+    x = torch.zeros((1, 4, 16, 192), dtype=torch.bfloat16)
+    k = x.new_zeros((9 * 4096, 385))
+    trial.probe_rounding(x, k[:-1])
+    assert not x.count_nonzero() and not k[:, 384].count_nonzero()
+    trial.probe_rounding(x, k)
+    assert x.count_nonzero() == 1 and x[0, 2, 0, 0] == 1
+    lane = k[:, 384].view(9, 4096)
+    assert lane[0, :2].tolist() == [-1160, -1240]
+    assert lane[8, :4].tolist() == [-187, -143, -186, -2048]
+    assert lane[0, 1024:1027].tolist() == [-87, -138, -186]
+    assert lane[0, 2048] == 0 and (lane != -2048).sum() == 39
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize(
+    "q,n", [(512, 32008), (512, 32007), (512, 32006), (294, 32001), (305, 32015), (336, 32004), (128, 40961)]
+)
+def test_ordered_recompute_matches_native(growth, q, n):
+    import mimo_global_max as trial
+
+    run = trial.layer(q, n, stream=True)
+    run("A")
+    run("H")
+
+
+@pytest.mark.parametrize("total", [471859, 524288, 471624, 471916, 521596, 522870])
+@pytest.mark.parametrize("pack", [False, True])
+def test_k8_statistics_only_on_odd_widths(growth, total, pack, monkeypatch):
+    import sys
+    from unittest.mock import MagicMock
+
+    import mimo_global_max as trial
+
+    kernels = SimpleNamespace(_finish=MagicMock(), _output=MagicMock(), _stats=MagicMock())
+    kernels._output.arg_names = ["PACKED"]
+    output = kernels._output.__getitem__.return_value
+    output.return_value.src.constants = {(0,): pack}
+    monkeypatch.setitem(sys.modules, "mimo_global_ordered", kernels)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda x: x.is_meta))
+    monkeypatch.setattr(torch.Tensor, "data_ptr", lambda x: x.storage_offset() * x.element_size())
+    calls, launches = [], []
+
+    def record(name):
+        def launch(*, grid, block, args):
+            tx, k, part, mx, q, n = args
+            assert grid == (4 * ((q + 31) // 32), 32, 4) and block == (128, 1, 1)
+            assert tx.is_contiguous() and tx.shape == (4, 16, q, 192)
+            assert k.stride() == (1280, 1) and len(k) == n
+            assert part.shape == (64 * q, 32) and mx.shape == (64 * q,)
+            calls.append((name, q, n))
+
+        return launch
+
+    monkeypatch.setattr(trial, "k8_stats", lambda device: {name: record(name) for name in ("peak", "denom")})
+    rows = list(growth.replay(total))[-8:]
+    expected = []
+    with torch.device("meta"):
+        for q, n in growth.shapes(rows):
+            x = torch.empty((q, 13568), dtype=torch.bfloat16)[:, :12288].view(q, 4, 16, 192)
+            k, v = x.new_empty((n, 1280)).split((768, 512), -1)
+            if n % 2:
+                assert trial.ordered(x, k, v, k8=True, pack=pack, launches=launches).shape == (q, 8192)
+                assert output.call_args.kwargs["PACKED"] is pack
+                expected.append((q, n))
+                shifted = x.new_empty((n, 1280))[:, 1:769]
+                with pytest.raises(AssertionError):
+                    trial.ordered(x, shifted, v, k8=True, pack=pack)
+            else:
+                with pytest.raises(AssertionError):
+                    trial.ordered(x, k, v, k8=True, pack=pack)
+    assert launches == [(q, n, pack) for q, n in expected] and expected
+    assert calls == [(name, q, n) for q, n in expected for name in ("peak", "denom")]
+    kernels._stats.__getitem__.assert_not_called()
+    assert kernels._finish.__getitem__.call_count == 2 * len(expected)
+    assert kernels._output.__getitem__.call_count == len(expected)
+    with torch.device("meta"):
+        k, v = x.new_empty((40961, 1280)).split((768, 512), -1)
+        with pytest.raises(AssertionError):
+            trial.ordered(x, k, v, pack=True)
+        with pytest.raises(AssertionError):
+            trial.ordered(x, k[:31999], v[:31999], k8=True, pack=pack)
+        # A stale specialization would silently benchmark the wrong loop with identical values.
+        output.return_value.src.constants = {(0,): not pack}
+        with pytest.raises(AssertionError):
+            trial.ordered(x, k, v, k8=True, pack=pack)
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+def test_k8_stats_match_native(growth):
+    import mimo_global_max as trial
+
+    run = trial.layer(128, 40961, stream=True, k8=True, pack=True)
+    run("A")
+    run("K")
+    run("P")

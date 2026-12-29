@@ -207,7 +207,7 @@ impl Autoregressive {
             let stop = self.sampling.eos.contains(&t);
             if let Some(f) = self.reading.as_mut() {
                 f.said += 1;
-                f.stopped |= stop;
+                f.stopped |= stop || f.request_end == Some(self.generated);
             }
             if stop {
                 return Ok(true);
@@ -697,6 +697,7 @@ impl Autoregressive {
                     live: None,
                     serial_media: false,
                     prefill_only: false,
+                    request_end: None,
                     checkpoint: None,
                     restore: Vec::new(),
                     prompt: t.len(),

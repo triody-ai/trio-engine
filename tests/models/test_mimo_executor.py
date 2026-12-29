@@ -1,270 +1,222 @@
-"""CPU contract tests for Trio's optional V1 MXFP4 execution path."""
+"""Exercise the native live worker on real hybrid pages and a tiny packed checkpoint."""
 
 import asyncio
-import base64
-import io
 import json
-import os
-import sys
-from pathlib import Path
-from types import SimpleNamespace
 
-import numpy as np
 import pytest
-from PIL import Image
+import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 
-from trio_engine.models.mimo_executor import MimoExecutor
-
-
-def delta(text, ids, finish=None, cached=128):
-    output = SimpleNamespace(text=text, token_ids=ids, finish_reason=finish)
-    return SimpleNamespace(prompt_token_ids=range(153), num_cached_tokens=cached, outputs=[output])
-
-
-class Engine:
-    def __init__(self):
-        self.renderer = self
-        self.closed = []
-        self.stopped = False
-        self.started = asyncio.Event()
-
-    async def render_cmpl_async(self, messages):
-        (self.inputs,) = messages
-        return [{"type": "multimodal"}]
-
-    async def generate(self, rendered, params, request_id):
-        self.started.set()
-        self.params = params
-        assert rendered == {"type": "multimodal"}
-        try:
-            if request_id == "waiting":
-                await asyncio.Event().wait()
-            if request_id == "broken":
-                raise ValueError("invalid audio")
-            if request_id == "dropped":
-                return
-            if request_id == "rejected":
-                yield delta("invalid", [36], "error")
-                return
-            if request_id == "coalesced":
-                yield delta("你好", [31, 32, params.stop_token_ids[-1]], "stop")
-                return
-            if params.max_tokens == 1:
-                yield delta("uncommitted", [3], "length")
-                return
-            yield delta("你好", [31, 32])
-            yield delta("", [151645], "stop")
-        except (GeneratorExit, asyncio.CancelledError):
-            # This is where AsyncLLM.generate aborts the worker request.
-            self.closed.append(request_id)
-            raise
-
-    def shutdown(self):
-        self.stopped = True
+from support.mimo import checkpoint, run
+from trio_engine.mimo import build
+from trio_engine.mimo_live import NativeExecutor
 
 
 @pytest.fixture
-def launch(monkeypatch, tmp_path):
-    folder = tmp_path / "audio_tokenizer"
-    folder.mkdir()
-    for f in ("config.json", "model.safetensors"):
-        (folder / f).touch()
-    engine = Engine()
+def worker(tmp_path):
+    config, weights = checkpoint(tmp_path, packed=True)
+    config.update(image_token_id=50, audio_token_id=51)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    tokenizer = Tokenizer(WordLevel({str(i): i for i in range(config["vocab_size"])}))
 
-    def build(args):
-        engine.config = args
-        return engine
+    def encode(kind, value):
+        return weights["model.embed_tokens.weight"][value]
 
-    modules = {
-        "vllm.engine.arg_utils": dict(AsyncEngineArgs=SimpleNamespace),
-        "vllm.sampling_params": dict(SamplingParams=SimpleNamespace, RequestOutputKind=SimpleNamespace(DELTA="delta")),
-        "vllm.v1.engine.async_llm": dict(AsyncLLM=SimpleNamespace(from_engine_args=build)),
-    }
-    for name, fields in modules.items():
-        monkeypatch.setitem(sys.modules, name, SimpleNamespace(**fields))
-
-    def create(*, tp=1, eager=True, **kwargs):
-        return MimoExecutor.create(str(tmp_path), tp=tp, context=16384, memory=0.9, max_seqs=4, eager=eager, **kwargs)
-
-    return create
-
-
-def test_launch_does_not_override_mixed_checkpoint_quantization(launch, tmp_path):
-    executor = launch(tp=2, eager=False, moe_backend="marlin")
-    args = executor.engine.config
-    assert args.tensor_parallel_size == 2
-    assert args.moe_backend == "marlin"
-    assert args.enable_prefix_caching and args.enable_chunked_prefill
-    assert not args.enable_flashinfer_autotune
-    assert args.limit_mm_per_prompt["video"] == 0
-    assert args.compilation_config == {"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}
-    assert args.cudagraph_capture_sizes == [1, 2, 4]
-    assert not hasattr(args, "quantization")
-    assert not hasattr(launch().engine.config, "cudagraph_capture_sizes")
-    with pytest.raises(ValueError):
-        launch(tp=3)
-    (tmp_path / "audio_tokenizer" / "model.safetensors").unlink()
-    with pytest.raises(FileNotFoundError, match="audio_tokenizer"):
-        launch()
+    executor = NativeExecutor(
+        tmp_path,
+        tokenizer,
+        encode,
+        context=256,
+        memory=32 << 20,
+        sessions=1,
+        batch=4,
+        device="cpu",
+        dtype=torch.float32,
+        eos=(),
+    )
+    try:
+        yield executor
+    finally:
+        executor.shutdown()
 
 
-def test_media_identities_delta_accounting_and_silent_warmup(launch):
-    executor = launch()
-    media = {"image": [Image.new("RGB", (32, 32))], "audio": [(np.zeros(4096, dtype=np.float32), 16000)]}
-    ids = {"image": ["picture-hash"], "audio": ["audio-hash"]}
+def test_retained_exact_prefix_and_media_identity(worker, tmp_path):
+    async def reply(name, prefix, key, image, owner):
+        stream = worker.generate(
+            prefix,
+            {"image": [image], "audio": [[8, 9]]},
+            {"image": [key], "audio": ["voice"]},
+            limit=2,
+            request_id=name,
+            owner=owner,
+        )
+        return [int(text) async for text, _ in stream]
 
-    async def run():
-        data = executor.generate("template", media, ids, request_id="one", limit=32)
-        assert [step async for step in data] == [("你好", 2), ("", 1)]
-        assert executor.engine.inputs["multi_modal_data"] is media
-        assert executor.engine.inputs["multi_modal_uuids"] is ids
-        assert executor.engine.params.output_kind == "delta"
-        stats = executor.stats["one"]
-        assert stats["prompt_tokens"] == 153
-        assert stats["cached_tokens"] == 128
-        assert stats["generated_tokens"] == 3
-        assert stats["finish_reason"] == "stop"
-        assert 0 <= stats["render_ms"] <= stats["first_token_ms"] <= stats["elapsed_ms"]
-        coalesced = executor.generate("template", media, ids, request_id="coalesced", limit=32)
-        assert [step async for step in coalesced] == [("你好", 2), ("", 1)]
-        assert executor.stats["coalesced"]["generated_tokens"] == 3
-        warm = executor.generate("prefix", {}, {}, request_id="warm", limit=0, prefill_only=True)
-        assert [step async for step in warm] == []
-        assert executor.engine.inputs == {"prompt": "prefix"}
-        assert executor.engine.params.max_tokens == 1
-        assert executor.stats["warm"]["generated_tokens"] == 1
-        with pytest.raises(ValueError, match="content ID"):
-            await anext(executor.generate("bad", media, {"image": []}, request_id="mismatch", limit=8))
-        assert not executor.engine.closed
+    async def exercise():
+        prompt = [3, 50, 51, 7]
+        history = [3, 19, 20, 8, 9, 7]
+        first = await reply("start", prompt, "a", [19, 20], "alice")
+        assert first == run(tmp_path, 4, [history])[0][:2]
+        assert worker.model.compact_kv
+        assert worker.stats["start"]["encoded_positions"] == 4
+        assert worker.stats["start"]["cached_tokens"] == 0
+        sid = worker.sid
+        prompt += first + [10, 11]
+        history += first + [10, 11]
+        second = await reply("append", prompt, "a", [19, 20], "alice")
+        assert second == run(tmp_path, 4, [history])[0][:2]
+        assert worker.sid == sid
+        assert worker.stats["append"]["cached_tokens"] == 7
+        assert worker.stats["append"]["encoded_positions"] == 0
+        # Same identity but a changed attachment invalidates all KV.
+        prompt += second + [12]
+        await reply("replace", prompt, "b", [18, 19], "alice")
+        assert worker.sid != sid
+        assert worker.stats["replace"]["cached_tokens"] == 0
+        assert worker.stats["replace"]["encoded_positions"] == 2
+        assert await reply("other", prompt, "a", [19, 20], "bob")
+        assert worker.stats["other"]["encoded_positions"] == 4
+        assert worker.stats["other"]["cached_tokens"] == 0
+        await worker.release("alice")
+        assert worker.sid is not None
+        await worker.release("bob")
+        assert worker.sid is None and not worker.engine.callbacks
+        await reply("anonymous", prompt, "a", [19, 20], None)
+        assert worker.sid is None and not worker.model.media
 
-    asyncio.run(run())
-    executor.shutdown()
-    assert executor.engine.stopped
+    asyncio.run(exercise())
 
 
-def test_worker_timestamps_survive_coalescing_and_exclude_consumer_delay(launch, monkeypatch):
-    executor = launch()
-    # Distinct clocks. Only the engine core knows how far apart its tokens were.
-    now = 5.0
-    monkeypatch.setattr("trio_engine.models.mimo_executor.perf_counter", lambda: now)
+def test_silent_and_cancel_leave_no_unpublished_token(worker):
+    async def exercise():
+        silent = worker.generate([1, 3, 4], {}, {}, limit=1, request_id="silent", owner="a", prefill_only=True)
+        assert [step async for step in silent] == []
+        assert worker.stats["silent"]["generated_tokens"] == 0
+        stream = worker.generate([1, 3, 4, 2], {}, {}, limit=3, request_id="reply", owner="a")
+        await anext(stream)
+        await stream.aclose()
+        assert worker.stats["reply"]["cached_tokens"] == 3
+        assert worker.stats["reply"]["finish_reason"] == "abort"
+        assert worker.sid is None and not worker.engine.callbacks
+        worker.eos = tuple(range(53))
+        new = worker.generate([1, 3, 4, 2], {}, {}, limit=1, request_id="new", owner="a")
+        assert [step async for step in new] == [("", 1)]
+        assert worker.stats["new"]["cached_tokens"] == 0
+        assert worker.stats["new"]["finish_reason"] == "stop"
+        with pytest.raises(ValueError, match="placeholder"):
+            await anext(worker.generate([50], {}, {}, limit=1, request_id="bad", owner="a"))
+        assert worker.sid is None and not worker.engine.callbacks
 
-    async def generate(rendered, params, request_id):
-        nonlocal now
-        now += 0.25
-        update = delta("hi", [31, 32, 151645], "stop")
-        if request_id == "with-stats":
-            update.metrics = SimpleNamespace(
-                queued_ts=400.0, scheduled_ts=400.015, first_token_ts=400.1, last_token_ts=400.118
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("pending", [0, 1])
+def test_oversized_media_preserves_batch_shapes(worker, pending):
+    async def exercise():
+        # Lower the staging limit to two batches. Cut through an image,
+        # including the first physical position of a pending sample.
+        def generate(name):
+            return worker.generate(
+                prefix + [3, 50, 8, 51, 9],
+                {"image": [[19] * 17], "audio": [[12] * 6]},
+                {"image": ["screen"], "audio": ["clip"]},
+                limit=2,
+                request_id=name,
+                owner=name,
             )
-        yield update
 
-    executor.engine.generate = generate
+        actual = []
+        step = worker.model.step
 
-    async def run():
-        nonlocal now
-        for key in ("with-stats", "without-stats"):
-            output = executor.generate("test", {}, {}, request_id=key, limit=5)
-            assert await anext(output) == ("hi", 2)
-            now += 2
-            assert [item async for item in output] == [("", 1)]
-            stats = executor.stats[key]
-            assert stats["engine_elapsed_ms"] == 250 and stats["elapsed_ms"] == 2250
-        stats = executor.stats["with-stats"]
-        assert stats["engine_queue_ms"] == pytest.approx(15)
-        assert stats["engine_prefill_ms"] == pytest.approx(85)
-        assert stats["decode_ms"] == pytest.approx(18)
-        assert "decode_ms" not in executor.stats["without-stats"]
+        def record(steps):
+            actual.extend((s.start, len(s.tokens), len(s.embeds)) for s in steps)
+            return step(steps)
 
-    asyncio.run(run())
+        worker.model.step = record
+        for name, size in [("control", 256), ("split", 8)]:
+            worker.buffer = size
+            prefix = [3, 4]
+            if pending:
+                stream = worker.generate(prefix, {}, {}, limit=1, request_id="initial", owner=name)
+                prefix.extend([int(text) async for text, _ in stream])
+            actual.clear()
+            output = [text async for text, _ in generate(name)]
+            if name == "control":
+                expected = actual.copy(), output
+            else:
+                assert (actual, output) == expected
 
-
-def test_early_close_cancellation_and_independent_request_ids(launch):
-    executor = launch()
-
-    def request(name):
-        return executor.generate("template", {}, {}, request_id=name, limit=8)
-
-    async def run():
-        task = asyncio.create_task(anext(request("waiting")))
-        await executor.engine.started.wait()
-        with pytest.raises(ValueError, match="unique active"):
-            await anext(request("waiting"))
-        turn = request("other")
-        assert await anext(turn) == ("你好", 2)
-        await turn.aclose()
-        assert executor.engine.closed == ["other"]
-        assert executor.stats["other"]["finish_reason"] == "abort"
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert executor.engine.closed == ["other", "waiting"]
-        assert executor.stats["waiting"]["finish_reason"] == "abort"
-        with pytest.raises(ValueError, match="invalid audio"):
-            await anext(request("broken"))
-        assert executor.stats["broken"]["finish_reason"] == "error"
-        assert [step async for step in request("waiting2")] == [("你好", 2), ("", 1)]
-
-    asyncio.run(run())
+    asyncio.run(exercise())
 
 
-def test_stats_are_bounded(launch):
-    executor = launch()
-
-    async def run():
-        for idx in range(280):
-            turn = executor.generate("prefix", {}, {}, request_id=str(idx), limit=1)
-            assert [step async for step in turn] == [("uncommitted", 1)]
-
-    asyncio.run(run())
-    assert len(executor.stats) == 256
-    assert "0" not in executor.stats
-    assert executor.stats["279"]["finish_reason"] == "length"
+def test_no_external_executor(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIO_MIMO_EXECUTOR", "external")
+    with pytest.raises(ValueError, match="native"):
+        build(tmp_path)
+    monkeypatch.delenv("TRIO_MIMO_EXECUTOR")
+    for kwargs in ({"tp": 2}, {"sessions": 2}):
+        with pytest.raises(ValueError, match="one live"):
+            build(tmp_path, **kwargs)
 
 
-@pytest.mark.parametrize("request_id", ["dropped", "rejected"])
-def test_worker_failure_cannot_finish_a_turn(launch, request_id):
-    executor = launch()
+def test_first_im_end_leaves_only_the_sample_pending(tmp_path):
+    config, _ = checkpoint(tmp_path, packed=True, vocab_size=151680)
+    config.update(image_token_id=50, audio_token_id=51, max_position_embeddings=1024)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    tokenizer = Tokenizer(WordLevel({"click": 7, "[]": 1294}))
+    worker = NativeExecutor(
+        tmp_path,
+        tokenizer,
+        None,
+        context=1024,
+        memory=192 << 20,
+        sessions=1,
+        batch=512,
+        device="cpu",
+        dtype=torch.float32,
+    )
+    steps, choices = [], []
+    forward = worker.model.forward
 
-    async def run():
-        with pytest.raises(RuntimeError, match="MiMo worker ended"):
-            await anext(executor.generate("template", {}, {}, request_id=request_id, limit=8))
-        assert executor.stats[request_id]["finish_reason"] == "error"
+    def controlled(batch, *args, **kwargs):
+        logits = forward(batch, *args, **kwargs)
+        steps.extend((s.start, list(s.tokens)) for s in kwargs["steps"])
+        if logits is not None:
+            logits.fill_(-1e4)
+            logits[0, choices.pop(0)] = 0
+        return logits
 
-    asyncio.run(run())
+    worker.model.forward = controlled
+    prompt = [3, 4, 5]
 
+    async def reply(ids, tokens):
+        steps.clear()
+        choices[:] = tokens
+        stream = worker.generate(ids, {}, {}, limit=len(tokens), request_id="turn", owner="alice")
+        return "".join([text async for text, _ in stream]), worker.stats["turn"]
 
-@pytest.mark.skipif(not os.getenv("TRIO_MIMO"), reason="Set TRIO_MIMO to a MiMo-V2.6-Flash-RL snapshot")
-def test_live_media_positions_match_the_v1_processor():
-    """Requires only config.json and tokenizer.json. No CUDA device or model download."""
-    from tokenizers import Tokenizer
-    from transformers import PreTrainedTokenizerFast
-    from vllm.transformers_utils.processors.mimo_v2_omni import MiMoOmniProcessor
+    async def exercise():
+        for q in (18, 512, 748):
+            text, stats = await reply(prompt, [151645])
+            assert text == "" and stats["first_eos_id"] == 151645
+            assert stats["generated_tokens"] == 1 and stats["decode_ms"] == 0 and stats["finish_reason"] == "stop"
+            assert steps == [(0, prompt)] and worker.tokens == prompt + [151645]
+            tail = [151645] + [6] * (q - 1)
+            text, stats = await reply(prompt + tail, [7, 151645])
+            assert text == "click" and "first_eos_id" not in stats
+            assert stats["cached_tokens"] == len(prompt)
+            assert steps == [(3 + i, tail[i : i + 512]) for i in range(0, q, 512)] + [(3 + q, [7])]
+        for tokens in ([151643], [151672], [1294, 151645], [7]):
+            _, stats = await reply(prompt, tokens)
+            assert "first_eos_id" not in stats
+        choices.append(151645)
+        stream = worker.generate(prompt, {}, {}, limit=1, request_id="turn", owner="alice")
+        assert await anext(stream) == ("", 1)
+        await stream.aclose()
+        assert "first_eos_id" not in worker.stats["turn"]
 
-    from trio_engine.models.mimo_input import ANSWER, AUDIO, END, IMAGE, Prompt, picture, sound
-
-    folder = Path(os.environ["TRIO_MIMO"])
-    config = SimpleNamespace(**json.loads((folder / "config.json").read_text()))
-    tokenizer_json = str(folder / "tokenizer.json")
-    raw = Tokenizer.from_file(tokenizer_json)
-    tokenizer = PreTrainedTokenizerFast(tokenizer_file=tokenizer_json, pad_token="<|endoftext|>", eos_token=END)
-    processor = MiMoOmniProcessor.from_hf_config(tokenizer, config)
-    prompt = Prompt("<|im_start|>system\n测试" + END)
-    images, clips = [], []
-    for size, samples in [((1024, 662), 16000), ((960, 640), 24000), ((800, 480), 32000), ((288, 288), 1024)]:
-        buffer = io.BytesIO()
-        Image.new("RGB", size, "green").save(buffer, "JPEG")
-        frame = picture({"url": "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()})
-        audio = sound(bytes(2 * samples))
-        prompt += Prompt("<|im_start|>user\n" + IMAGE + "请回答" + AUDIO + END + ANSWER, (frame, audio))
-        images.append(frame.value)
-        # The V1 input parser resamples the 16 kHz mono zeros to 24 kHz.
-        clips.append(np.zeros(samples * 3 // 2, dtype=np.float32))
-        reference = processor(text=prompt.text, images=images, audio=clips, return_tensors="pt")["input_ids"][0]
-        expected = []
-        items = iter(prompt.items)
-        for token in raw.encode(prompt.text, add_special_tokens=False).ids:
-            n = next(items).positions if token in (config.image_token_id, config.audio_token_id) else 1
-            expected.extend([token] * n)
-        assert len(reference) == prompt.size(raw)
-        assert reference.tolist() == expected
-        prompt += Prompt("收到！" + END)
+    try:
+        asyncio.run(exercise())
+    finally:
+        worker.shutdown()

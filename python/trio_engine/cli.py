@@ -82,9 +82,9 @@ def serve(a: argparse.Namespace) -> None:
     row = _row(a)
     row.check()
     if a.memory is None:
-        a.memory = _memory("0.9" if row.server == "mimo" else "0.9,0.6")
+        a.memory = _memory("0.8" if row.server == "mimo" else "0.9,0.6")
     if a.max_num_batched_tokens is None:
-        a.max_num_batched_tokens = 4096 if row.server == "mimo" else 8192
+        a.max_num_batched_tokens = 512 if row.server == "mimo" else 8192
     if row.server == "mimo":
         from .mimo import serving
 
@@ -362,7 +362,7 @@ def main(argv: list[str] | None = None) -> None:
         "is served, is read from the checkpoint; `trio models` lists what there is.",
     )
     s.add_argument("model")
-    s.add_argument("--tensor-parallel-size", type=int, help="MiMo execution ranks (default one)")
+    s.add_argument("--tensor-parallel-size", type=int, help="native MiMo supports one rank")
     s.add_argument("--enforce-eager", action="store_true", help="MiMo startup without graph compilation")
     s.add_argument("--host", default="0.0.0.0")
     s.add_argument("--port", type=int, default=8000)
@@ -383,7 +383,7 @@ def main(argv: list[str] | None = None) -> None:
         "--max-tokens",
         dest="max_num_batched_tokens",
         type=int,
-        help="tokens one batch may hold (MiMo 4096, others 8192)",
+        help="tokens one batch may hold (MiMo 512, others 8192)",
     )
     s.add_argument(
         "--pipeline",

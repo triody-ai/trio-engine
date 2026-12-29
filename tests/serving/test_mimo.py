@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import threading
+import wave
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +14,7 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocket
 
 from trio_engine.mimo import Conversation, Live, application
-from trio_engine.models.mimo_input import ANSWER, AUDIO, END, IMAGE, MODEL, Prompt, fragment, picture
+from trio_engine.models.mimo_input import ANSWER, AUDIO, END, IMAGE, MODEL, Prompt, fragment, picture, projection
 
 BEGIN = "<|im_start|>user\n"
 
@@ -121,6 +122,61 @@ def test_silent_then_speech_then_resume(engine):
         ws.send_json({"type": "finish", "input_id": 2})
         assert ws.receive_json()["type"] == "done"
         assert ws.receive()["code"] == 1000
+
+
+def test_project_exact_history_and_socket_local_references(engine):
+    http, worker = engine
+    photo = {"type": "image_url", "image_url": jpeg()}
+    ref = {"type": "media_ref", "index": 0}
+
+    def cut(i, *parts):
+        return dict(start(*parts, max_tokens=4), type="project", input_id=i)
+
+    with http.websocket_connect("/v1/duplex") as ws:
+        for i, parts in enumerate(([photo, text("temporary")], [ref, text("new")])):
+            ws.send_json(cut(i, *parts))
+            assert ws.receive_json()["output_remaining"] == 4
+            assert ws.receive_json()["text"] == "你好"
+            assert ws.receive_json()["type"] == "paused"
+        old, current = worker.calls
+        assert current[0] == BEGIN + IMAGE + "new" + END + ANSWER
+        assert old[1]["image"][0] is current[1]["image"][0]
+        assert old[2] == current[2]
+        with http.websocket_connect("/v1/duplex") as other:
+            other.send_json(cut(0, ref))
+            assert other.receive_json()["type"] == "error"
+        ws.send_json(cut(1, ref))
+        assert ws.receive_json()["type"] == "error"
+
+
+def test_long_projection_resamples_each_new_slice_once_and_enforces_model_limits():
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as f:
+        f.setparams((1, 2, 16000, 0, "NONE", ""))
+        f.writeframes(bytes(8000))
+    clip = {"type": "input_audio", "input_audio": {"format": "wav", "data": base64.b64encode(buf.getvalue()).decode()}}
+    calls = []
+
+    def resample(samples, *, orig_sr):
+        calls.append((len(samples), orig_sr))
+        return samples.repeat(3)[::2]
+
+    first = projection(start(clip), (), resample)
+    ref = {"type": "media_ref", "index": 0}
+    prompt = projection(start(*([text("frame"), ref] * 199), clip), first.items, resample)
+    assert calls == [(4000, 16000)] * 2
+    assert prompt.items[0] is first.items[0]
+    assert prompt.items[0].value[1] == 24000
+    assert prompt.items[-1].key == first.items[0].key
+    assert prompt.text.count(AUDIO) == 200
+    tokenizer = SimpleNamespace(encode=lambda s, **kw: SimpleNamespace(ids=list(s)))
+    assert Live(None, tokenizer, 262144).count(prompt) == len(prompt.text) + 200
+    with pytest.raises(ValueError, match="too many media"):
+        Live(None, tokenizer, 32768).count(prompt)
+    with pytest.raises(ValueError, match="too many new attachments"):
+        projection(start(*([clip] * 129)), (), resample)
+    with pytest.raises(ValueError):
+        fragment(start(ref), True, False)
 
 
 def test_interruption_discards_unpublished_tail(engine):
@@ -502,12 +558,97 @@ def test_cli_serves_the_pinned_model_on_only_the_requested_devices(tmp_path, mon
 
     monkeypatch.setattr(mimo, "build", build)
     monkeypatch.setattr(front, "serve", serve)
-    cli.main(["serve", str(path), "--device", "cuda:1,cuda:2", "--memory", "0.88", "--enforce-eager"])
+    cli.main(["serve", str(path), "--device", "cuda:1", "--memory", "0.88", "--enforce-eager"])
     assert seen == [
         (
             str(path),
-            "1,2",
-            dict(tp=2, batch_tokens=4096, memory=0.88, context=32768, sessions=2, eager=True, api_key="test-key"),
+            "1",
+            dict(tp=1, batch_tokens=512, memory=0.88, context=32768, sessions=1, eager=True, api_key="test-key"),
         )
     ]
     assert os.environ["CUDA_VISIBLE_DEVICES"] == "4,5"
+
+
+@pytest.fixture
+def eos_client():
+    class Stops(Worker):
+        async def generate(self, *args, request_id, prefill_only, **kwargs):
+            if prefill_only:
+                return
+            yield "", 1
+            self.stats[request_id] = dict(generated_tokens=1, finish_reason="stop", first_eos_id=151645)
+
+    tokenizer = SimpleNamespace(encode=lambda s, **kw: SimpleNamespace(ids=list(s)))
+    with TestClient(application(Live(Stops(), tokenizer, 32768))) as http:
+        yield http
+
+
+def test_opt_in_first_eos_on_final_chat_choice(eos_client):
+    body = start(text("observe"), max_tokens=1)
+
+    def chat(**options):
+        return eos_client.post("/v1/chat/completions", json={**body, **options})
+
+    expected = dict(index=0, message=dict(role="assistant", content=""), finish_reason="stop")
+    assert chat().json()["choices"] == [expected]
+    for flag in (False, "true", 1):
+        assert chat(live_eos=flag).json()["choices"] == [expected]
+    assert chat(live_eos=True).json()["choices"] == [dict(expected, first_eos_id=151645)]
+    data, done = chat(live_eos=True, stream=True).text.strip().split("\n\n")
+    assert done == "data: [DONE]"
+    assert json.loads(data.removeprefix("data: "))["choices"] == [
+        dict(index=0, delta={}, finish_reason="stop", first_eos_id=151645)
+    ]
+
+
+def test_first_eos_belongs_to_one_projection(eos_client):
+    with eos_client.websocket_connect("/v1/duplex") as ws:
+        for i, flag in enumerate((True, False, True)):
+            ws.send_json(start(text("observe"), type="project", input_id=i, live_eos=flag))
+            assert ws.receive_json()["first_position"] == i
+            expected = dict(type="paused", input_id=i, position=i, generated_tokens=1)
+            if flag:
+                expected["first_eos_id"] = 151645
+            assert ws.receive_json() == expected
+        ws.send_json(dict(type="finish", input_id=2))
+        assert ws.receive_json() == dict(type="done", input_id=2, finish_reason="stop")
+
+
+def test_prefill_only_never_confirms_a_quiet_turn(eos_client):
+    with eos_client.websocket_connect("/v1/duplex") as ws:
+        ws.send_json(start(text("observe"), prefill_only=True, live_eos=True))
+        assert ws.receive_json()["prefill_only"]
+        ws.send_json(dict(type="finish", input_id=0))
+        assert ws.receive_json() == dict(type="done", input_id=0, finish_reason="stop")
+
+
+@pytest.mark.parametrize(
+    "piece,count,reason,token",
+    [
+        ("", 1, "stop", None),
+        ("", 1, "stop", 151672),
+        ("", 1, "length", 151645),
+        ("", 2, "stop", 151645),
+        ("click", 1, "stop", 151645),
+    ],
+)
+def test_empty_or_inconsistent_completion_cannot_confirm_im_end(piece, count, reason, token):
+    class Incomplete(Worker):
+        async def generate(self, *args, request_id, **kwargs):
+            yield piece, count
+            self.stats[request_id] = dict(generated_tokens=count, finish_reason=reason, first_eos_id=token)
+
+    tokenizer = SimpleNamespace(encode=lambda s, **kw: SimpleNamespace(ids=list(s)))
+    with TestClient(application(Live(Incomplete(), tokenizer, 32768))) as http:
+        body = start(text("observe"), live_eos=True)
+        choice = http.post("/v1/chat/completions", json=body).json()["choices"][0]
+        assert "first_eos_id" not in choice
+
+
+def test_first_eos_at_budget_is_a_terminal_done(eos_client):
+    with eos_client.websocket_connect("/v1/duplex") as ws:
+        ws.send_json(start(text("observe"), max_tokens=1, live_eos=True))
+        assert ws.receive_json()["first_position"] == 0
+        assert ws.receive_json() == dict(
+            type="done", input_id=0, generated_tokens=1, first_eos_id=151645, finish_reason="stop"
+        )

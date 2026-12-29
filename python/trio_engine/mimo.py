@@ -1,9 +1,7 @@
 """Retained MiMo sessions over Trio's duplex protocol.
 
 Trio owns the observation boundaries, admission, media and cancellation.
-A generation is a cancellable lease on a single causal prefix. The packed
-MXFP4 executor can evict KV blocks: a session also keeps its canonical
-prompt so correctness is independent of the physical cache.
+Only a matching live prefix can reuse the resident KV and recurrent state.
 """
 
 from __future__ import annotations
@@ -31,6 +29,7 @@ from .models.mimo_input import (
     ANSWER,
     AUDIO,
     END,
+    IM_END_ID,
     IMAGE,
     MAX_PCM,
     MODEL,
@@ -38,7 +37,9 @@ from .models.mimo_input import (
     REVISION,
     Prompt,
     fragment,
+    media_limits,
     picture,
+    projection,
     sound,
 )
 
@@ -48,7 +49,14 @@ log = logging.getLogger(__name__)
 def generation_stats(stats):
     """The entire public worker stats schema. Omit unavailable measurements."""
     fields = {}
-    for key in ("prompt_tokens", "generated_tokens", "cached_tokens"):
+    for key in (
+        "prompt_tokens",
+        "generated_tokens",
+        "cached_tokens",
+        "encoded_images",
+        "encoded_clips",
+        "encoded_positions",
+    ):
         value = stats.get(key)
         if type(value) is int and value >= 0:
             fields[key] = value
@@ -105,6 +113,8 @@ class Live:
 
     @property
     def broken(self):
+        if getattr(self.worker, "broken", None):
+            return self.worker.broken
         if getattr(getattr(self.worker, "engine", None), "errored", False):
             return "MiMo executor stopped"
         return None
@@ -117,17 +127,19 @@ class Live:
 
     def count(self, prompt):
         kinds = Counter(i.kind for i in prompt.items)
-        if kinds["image"] > 48 or kinds["audio"] > 24:
+        if any(kinds[kind] > cap for kind, cap in media_limits(self.context).items()):
             raise ValueError("live context exhausted: too many media items")
         return prompt.size(self.tokenizer)
 
-    async def generate(self, prompt, limit, *, silent=False, result=None):
+    async def generate(self, prompt, limit, *, silent=False, result=None, owner=None):
         key = uuid.uuid4().hex
         t = time.perf_counter()
         started = False
         media, keys = prompt.inputs()
         self.counters["prefills" if silent else "generations"] += 1
-        output = self.worker.generate(prompt.text, media, keys, limit=limit, request_id=key, prefill_only=silent)
+        source = prompt.text if prompt.token_ids is None else prompt.token_ids
+        extra = {} if owner is None else {"owner": owner}
+        output = self.worker.generate(source, media, keys, limit=limit, request_id=key, prefill_only=silent, **extra)
         try:
             async for text, n in output:
                 if not started and text:
@@ -143,7 +155,14 @@ class Live:
                 result.update(stats)
                 if raw.get("finish_reason") in ("stop", "length"):
                     result["finish_reason"] = raw["finish_reason"]
-            for k in ("prompt_tokens", "generated_tokens", "cached_tokens"):
+            for k in (
+                "prompt_tokens",
+                "generated_tokens",
+                "cached_tokens",
+                "encoded_images",
+                "encoded_clips",
+                "encoded_positions",
+            ):
                 self.counters[k] += stats.get(k, 0) or 0
             if stats.get("render_ms") is not None:
                 self.counters["render_ms"] += round(stats["render_ms"])
@@ -152,9 +171,19 @@ class Live:
                 self.counters["first_tokens"] += 1
             self.counters["elapsed_ms"] += round((time.perf_counter() - t) * 1000)
 
-    async def warm(self, prompt):
+        if (
+            result is not None
+            and not silent
+            and not started
+            and result.get("finish_reason") == "stop"
+            and stats.get("generated_tokens") == 1
+            and raw.get("first_eos_id") == IM_END_ID
+        ):
+            result["first_eos_id"] = IM_END_ID
+
+    async def warm(self, prompt, owner):
         # The caller has already admitted this exact prefix.
-        async for _ in self.generate(prompt, 1, silent=True):
+        async for _ in self.generate(prompt, 1, silent=True, owner=owner):
             pass
 
     async def duplex(self, ws):
@@ -174,6 +203,8 @@ class Live:
             await asyncio.gather(
                 *(cancel(t) for t in (session.read, session.job, session.prefetch) if t), return_exceptions=True
             )
+            if session.owner is not None:
+                await self.worker.release(session.owner)
             if error:
                 with suppress(RuntimeError, WebSocketDisconnect, OSError, asyncio.TimeoutError):
                     await asyncio.wait_for(ws.send_json({"type": "error", "message": error}), 2)
@@ -194,14 +225,24 @@ class Live:
         meta = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": MODEL}
 
         def response(field, part, reason):
+            choice = {"index": 0, field: part, "finish_reason": reason}
+            if body.get("live_eos") is True and not body.get("prefill_only") and "first_eos_id" in result:
+                choice["first_eos_id"] = result["first_eos_id"]
             return {
                 **meta,
                 "object": "chat.completion.chunk" if field == "delta" else "chat.completion",
-                "choices": [{"index": 0, field: part, "finish_reason": reason}],
+                "choices": [choice],
             }
 
         result = {}
-        output = self.generate(prompt, limit, result=result)
+        # Admission runs behind the single configured bearer key. Anonymous
+        # clients always get a private, one-shot engine session.
+        owner = None
+        if getattr(self, "authenticated", False) and hasattr(self.worker, "release"):
+            key = request.headers.get("X-Trio-Session")
+            if key and len(key) <= 128:
+                owner = key
+        output = self.generate(prompt, limit, result=result, owner=owner)
 
         def reason(total):
             return result.get("finish_reason") or ("stop" if total < limit else "length")
@@ -233,6 +274,8 @@ class Conversation:
     def __init__(self, live, ws):
         self.live, self.ws = live, ws
         self.revision = -1
+        self.projected = False
+        self.owner = object() if hasattr(live.worker, "release") else None
         self.prefix = Prompt()
         self.produced = 0
         self.paused = True
@@ -245,6 +288,8 @@ class Conversation:
         if kind in ("paused", "done", "interrupted"):
             # The generation is fenced here. Publish once, never again on
             # the subsequent session finish or an interrupt while parked.
+            if kind == "interrupted" or not self.live_eos:
+                self.result.pop("first_eos_id", None)
             self.result.pop("finish_reason", None)
             fields.update(self.result)
             self.result = {}
@@ -253,7 +298,8 @@ class Conversation:
     async def generate(self, prompt, remaining):
         # Never queue an exception. A failed abort at a full queue would
         # block here forever while fence() waits for the producer to finish.
-        async with aclosing(self.live.generate(prompt, remaining, result=self.result)) as output:
+        stream = self.live.generate(prompt, remaining, result=self.result, owner=self.owner)
+        async with aclosing(stream) as output:
             async for text, n in output:
                 await self.pieces.put((text, n))
         await self.pieces.put(None)
@@ -272,7 +318,7 @@ class Conversation:
         # that prefill running only if this upload adds no media of its own.
         if len(prefix.items) > len(self.prefix.items) and prefix_tokens < self.live.context:
             await cancel(self.prefetch)
-            self.prefetch = asyncio.create_task(self.live.warm(prefix))
+            self.prefetch = asyncio.create_task(self.live.warm(prefix, self.owner))
         await self.send(
             "audio.open",
             rate=RATE,
@@ -308,7 +354,36 @@ class Conversation:
             prefix += Prompt(IMAGE, (final,))
         return prefix + Prompt(AUDIO, (sound(pcm),)) + tail
 
+    async def project(self, body):
+        """Reconcile a Harness cut with this socket's last acknowledged media.
+
+        The Harness owns history. A wait, rejected DSL or transient cue must
+        not survive the next cut. Rebuild the text and reuse immutable media
+        in wire order. Physical KV reuse remains the executor's decision.
+        """
+        if not self.paused or (self.revision >= 0 and not self.projected):
+            raise ValueError("projection requires an idle projection session")
+        if type(body.get("input_id")) is not int or body["input_id"] != self.revision + 1:
+            raise ValueError("out-of-order input_id")
+        if body.get("stream_audio") or body.get("prefill_only"):
+            raise ValueError("projection requires complete observations")
+        limit = budget(body, self.live.context)
+        prepare = getattr(self.live.worker, "prepare_projection", None)
+        if prepare is None:
+            prefix = await asyncio.to_thread(projection, body, self.prefix.items)
+        else:
+            prefix = await asyncio.to_thread(prepare, body, self.prefix, self.live.tokenizer)
+        self.projected = self.retain = self.pause = True
+        self.limit = self.produced + limit
+        self.revision += 1
+        await self.launch(prefix, False)
+
     async def admit(self, body):
+        self.live_eos = body.get("live_eos") is True
+        if body.get("type") == "project":
+            return await self.project(body)
+        if self.projected:
+            raise ValueError("expected a projection")
         start = self.revision < 0
         if body.get("type") != ("start" if start else "append"):
             raise ValueError("expected start followed by appends")
@@ -354,6 +429,9 @@ class Conversation:
         if self.prefetch:
             await cancel(self.prefetch)
             self.prefetch = None
+        await self.launch(prefix, silent)
+
+    async def launch(self, prefix, silent):
         used = await asyncio.to_thread(self.live.count, prefix)
         remaining = self.limit - self.produced
         if not prefix.text or used + remaining > self.live.context or remaining <= 0:
@@ -375,7 +453,7 @@ class Conversation:
             image_patch_budgets=[64],
         )
         if silent:
-            self.prefetch = asyncio.create_task(self.live.warm(prefix))
+            self.prefetch = asyncio.create_task(self.live.warm(prefix, self.owner))
         else:
             self.job = asyncio.create_task(self.generate(prefix, remaining))
 
@@ -417,7 +495,7 @@ class Conversation:
                         if kind == "finish" and self.paused:
                             await self.send("done", finish_reason="stop")
                             return
-                        if kind != "interrupt" or not self.retain:
+                        if kind != "interrupt" or not self.retain or self.projected:
                             raise ValueError("expected retained interruption")
                         await self.fence()
                         await self.send("interrupted", first_position=self.produced, needs_eos=not self.closed_turn)
@@ -435,7 +513,8 @@ class Conversation:
                     self.produced += n
                     if text:
                         self.last_delta = self.produced - 1
-                        self.prefix += Prompt(text)
+                        if not self.projected:
+                            self.prefix += Prompt(text)
                         await self.send("delta", position=self.last_delta, text=text)
                     continue
                 reason = await self.job
@@ -446,7 +525,10 @@ class Conversation:
                     )
                     return
                 self.produced = max(self.produced, self.last_delta + 2)
-                self.prefix += Prompt(END)
+                # The Harness projects the next authoritative transcript. Keep the
+                # acknowledged input and its token IDs intact until it arrives.
+                if not self.projected:
+                    self.prefix += Prompt(END)
                 self.paused = self.closed_turn = True
                 await self.send("paused", position=self.produced - 1)
         finally:
@@ -473,6 +555,12 @@ class Admission:
         live.active += 1
         try:
             return await self.app(scope, receive, send)
+        except BaseException:
+            # A failed ASGI send can follow a completed decode (e.g. [DONE]).
+            # No later HTTP request should inherit that unpublished lease.
+            if scope["type"] == "http" and hasattr(live.worker, "release"):
+                await live.worker.release(live.worker.owner)
+            raise
         finally:
             live.active -= 1
 
@@ -480,6 +568,7 @@ class Admission:
 def application(live, *, lifespan=None, api_key=None):
     from starlette.middleware import Middleware
 
+    live.authenticated = bool(api_key)
     middleware = [Middleware(Admission, live=live)]
     if api_key:
         # Keep an unkeyed loopback worker usable without the Rust extension.
@@ -500,10 +589,30 @@ def application(live, *, lifespan=None, api_key=None):
         )
 
     async def models(_):
-        return JSONResponse({"object": "list", "data": [{"id": MODEL, "object": "model"}]})
+        row = {"id": MODEL, "object": "model", "trio_project": 1, "trio_context": live.context}
+        if revision := getattr(live, "revision", None):
+            row["trio_revision"] = revision
+        if backend := getattr(live.worker, "backend", None):
+            row["trio_executor"] = backend
+        if backend == "native":
+            model = live.worker.model
+            row["trio_grouped_layers"] = len(model.prefillers)
+            row["trio_decode_layers"] = len(model.decoders)
+            row["trio_expert_graphs"] = len(model.expert_graphs)
+            row["trio_compact_kv"] = model.compact_kv
+            row["trio_page_tokens"] = model.tpp
+            row["trio_media_graphs"] = model.encode.graphs is not None
+            row["trio_tiled_vision"] = model.encode.tiled
+            row["trio_warmup_ms"] = live.worker.warmup_ms
+        return JSONResponse({"object": "list", "data": [row]})
 
     async def stats(_):
-        return JSONResponse(dict(live.counters))
+        fields = dict(live.counters)
+        if getattr(live.worker, "backend", None) == "native":
+            graphs = getattr(live.worker.model.encode, "graphs", None)
+            if graphs is not None:
+                fields["media_graph_replays"] = graphs.replays
+        return JSONResponse(fields)
 
     return Starlette(
         routes=[
@@ -521,7 +630,7 @@ def application(live, *, lifespan=None, api_key=None):
 
 @contextmanager
 def cuda_toolkit(root=None):
-    """Let FlashInfer build with the CUDA 13 wheels in a clean venv.
+    """Let native CUDA extensions build with the CUDA 13 wheels in a clean venv.
 
     A host toolkit may target a different CUDA major. Do not change system
     files or site-packages to provide the unversioned linker name.
@@ -550,13 +659,16 @@ def cuda_toolkit(root=None):
                     os.environ[key] = value
 
 
-def build(model, *, tp=1, context=32768, memory=0.9, sessions=2, eager=False, api_key=None, batch_tokens=4096):
+def build(
+    model, *, tp=1, context=32768, memory=0.8, sessions=1, eager=False, api_key=None, batch_tokens=512, device="cuda"
+):
     """Load the checkpoint in the event loop that owns the engine and sessions."""
     from tokenizers import Tokenizer
 
-    from .models.mimo_executor import MimoExecutor
-
-    os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    if os.getenv("TRIO_MIMO_EXECUTOR", "native") != "native":
+        raise ValueError("MiMo requires the native Trio executor")
+    if tp != 1 or sessions != 1:
+        raise ValueError("compact MiMo serves one live session on one device")
     if str(model) == MODEL:
         from huggingface_hub import snapshot_download
 
@@ -568,20 +680,35 @@ def build(model, *, tp=1, context=32768, memory=0.9, sessions=2, eager=False, ap
     if not 1 <= sessions <= min(context, batch_tokens):
         raise ValueError("session count must fit the context and batch budget")
     live = Live(None, Tokenizer.from_file(str(path / "tokenizer.json")), context, sessions)
+    if path.parent.name == "snapshots" and path.name == REVISION:
+        live.revision = REVISION
 
     @asynccontextmanager
     async def lifespan(app):
-        options = {"max_num_batched_tokens": min(batch_tokens, context)}
-        if os.environ.get("TRIO_MIMO_MOE"):
-            options["moe_backend"] = os.environ["TRIO_MIMO_MOE"]
-        with cuda_toolkit():
-            live.worker = MimoExecutor.create(
-                str(path), tp=tp, context=context, memory=memory, max_seqs=sessions, eager=eager, **options
-            )
-            try:
-                yield
-            finally:
-                live.worker.shutdown()
+        import torch
+
+        from .mimo_live import NativeExecutor
+        from .models.mimo_media import Encoders
+
+        dtype = torch.float32 if torch.device(device).type == "cpu" else torch.bfloat16
+        live.worker = NativeExecutor(
+            path,
+            live.tokenizer,
+            Encoders(path, device=device, dtype=dtype, eager=eager),
+            eager=eager,
+            context=context,
+            memory=memory,
+            sessions=sessions,
+            batch=min(batch_tokens, context),
+            device=device,
+            dtype=dtype,
+        )
+        try:
+            if os.environ.get("TRIO_MIMO_WARMUP") == "1":
+                await live.worker.warmup()
+            yield
+        finally:
+            live.worker.shutdown()
 
     return application(live, lifespan=lifespan, api_key=api_key), live
 
@@ -592,25 +719,21 @@ def serving(a):
     tp = a.tensor_parallel_size
     previous = os.environ.get("CUDA_VISIBLE_DEVICES")
     try:
+        if tp not in (None, 1):
+            raise ValueError("native MiMo requires one device")
         if a.device and a.device != "cuda":
-            devices = a.device.split(",")
-            if not all(d.startswith("cuda:") and d[5:].isdigit() for d in devices) or len(set(devices)) != len(devices):
-                raise ValueError("MiMo requires distinct CUDA devices, e.g. cuda:0,cuda:1")
-            if tp is not None and tp != len(devices):
-                raise ValueError("tensor parallelism does not match device count")
-            tp = len(devices)
-            os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(d[5:] for d in devices)
-        if len(set(a.memory)) != 1 or not 0 < a.memory[0] <= 1:
-            raise ValueError("MiMo requires one uniform GPU memory fraction")
-        if tp is not None and tp not in (1, 2, 4, 8):
-            raise ValueError("MiMo requires 1, 2, 4 or 8 tensor parallel ranks")
+            if not a.device.startswith("cuda:") or not a.device[5:].isdigit():
+                raise ValueError("MiMo requires one CUDA device, e.g. cuda:0")
+            os.environ["CUDA_VISIBLE_DEVICES"] = a.device[5:]
+        if len(a.memory) != 1 or not 0 < a.memory[0] <= 1:
+            raise ValueError("MiMo requires one GPU memory fraction")
         yield build(
             a.model,
             tp=tp or 1,
             batch_tokens=a.max_num_batched_tokens,
             context=32768 if a.context is None else a.context,
             memory=a.memory[0],
-            sessions=2 if a.sessions is None else a.sessions,
+            sessions=1 if a.sessions is None else a.sessions,
             eager=a.enforce_eager,
             api_key=a.api_key,
         )
@@ -642,10 +765,11 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8000, type=int)
     parser.add_argument("--tp", default=1, type=int)
-    parser.add_argument("--sessions", default=2, type=int)
+    parser.add_argument("--sessions", default=1, type=int)
     parser.add_argument("--context", default=32768, type=int)
-    parser.add_argument("--memory", default=0.9, type=float)
-    parser.add_argument("--eager", action="store_true")
+    parser.add_argument("--memory", default=0.8, type=float)
+    parser.add_argument("--eager", "--enforce-eager", action="store_true")
+    parser.add_argument("--max-num-batched-tokens", dest="batch_tokens", default=512, type=int)
     parser.add_argument("--api-key", default=os.environ.get("TRIO_API_KEY"))
     start(**vars(parser.parse_args()))
 
