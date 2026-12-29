@@ -2,6 +2,7 @@
 
 import json
 import math
+import sys
 
 import numpy as np
 import pytest
@@ -271,7 +272,16 @@ def test_incremental_media_pages_match_full_context(tmp_path, compact):
         sid = open_turn()
         fragment = [3, 18, -1, -1, 7]
         media = [(("bytes", b"a"), 2)]
-        assert engine.start_live(sid, fragment, media, limit=64, prefix=4) == 0
+        for prefix, error in [
+            (-1, OverflowError),
+            (2 * sys.maxsize + 2, OverflowError),
+            (1.2, TypeError),
+            (None, TypeError),
+        ]:
+            with pytest.raises(error):
+                engine.start_live(sid, fragment, media, limit=64, prefix=prefix)
+            assert not engine.step() and not records
+        assert engine.start_live(sid, fragment, media, limit=64, prefix=2 * sys.maxsize + 1) == 0
         history = []
         for i in range(3):
             if i:
