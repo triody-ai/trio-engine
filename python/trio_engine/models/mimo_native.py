@@ -415,12 +415,16 @@ class MiMo(Stepper):
         layer[slots] = qkv[:, -spec.kv :]
         sink = self.weights.get(name + "attention_sink_bias")
         if self.decoders and len(q) == 1 and not spec.window and spec.kv == 1280:
-            from ..kernels.mimo_decode import gather, odd_pv
+            from ..kernels.mimo_decode import even_pv, gather, odd_pv
 
             kv = gather(layer, rows[0][1])
+            n = len(kv)
+            if n % 2:
+                product = odd_pv if 16385 <= n <= 32767 or 65535 <= n <= 524287 else None
+            else:
+                product = even_pv if n % 8 and (32490 <= n <= 32766 or 65534 <= n <= 524286) else None
             use_pv = (
-                (16385 <= len(kv) <= 32767 or 65535 <= len(kv) <= 524287)
-                and len(kv) % 2 == 1
+                product is not None
                 and (spec.heads, spec.groups, spec.dim, spec.value_dim) == (64, 4, 192, 128)
                 and sink is None
                 and torch.__version__ == "2.14.0+cu130"
@@ -430,7 +434,7 @@ class MiMo(Stepper):
                 and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
                 and not os.environ.get("CUBLAS_WORKSPACE_CONFIG")
             )
-            result = _attend(q, kv, spec, None, sink, pv=odd_pv if use_pv else None)
+            result = _attend(q, kv, spec, None, sink, pv=product if use_pv else None)
         else:
             result = torch.cat([_attend(q[span], layer[address], spec, mask, sink) for span, address, mask in rows])
         return F.linear(result, self.weights[name + "o_proj.weight"])

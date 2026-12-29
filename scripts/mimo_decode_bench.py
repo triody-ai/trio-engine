@@ -6,6 +6,7 @@ are loaded. Inputs are teacher-forced visible DSL IDs, not model predictions.
 
 import argparse
 import json
+import random
 import sys
 import time
 from types import SimpleNamespace
@@ -103,23 +104,44 @@ def measure_pv(length, seed):
     weights = torch.randn((64, 1, length), device="cuda", dtype=torch.bfloat16)
     if seed == 831:
         weights = weights.softmax(-1, dtype=torch.float32).bfloat16()
-    if seed == 1729:
+    if seed == 1729 and length % 2:
         weights[..., ::17] = 0
         values[::71] = 256
         values[1::71] = -256
+    elif seed == 1729:
+        weights.abs_().mul_(2.0 / length)
+        for i in (0, 16, 31, 64):
+            values[i], values[127 + i] = 256, -256
+            weights[..., i] = weights[..., 127 + i] = 1
+    elif seed == 4321:
+        values[::69], values[1::69] = 256, -256
+        weights[..., ::69] = weights[..., 1::69] = 1
 
     def reference():
         return torch.einsum("hrtk,khd->thrd", weights.unflatten(0, (4, 16)), values).reshape(1, -1)
 
     def candidate():
-        return mimo_decode.odd_pv(weights, values)
+        return (mimo_decode.odd_pv if length % 2 else mimo_decode.even_pv)(weights, values)
 
     ref = reference()
     assert_equal(ref, candidate())
     times = [[], []]
-    if seed == 831 and length in (65535, 163841, 471859, 524287):
+    if seed == 831 and length in (
+        32490,
+        65534,
+        65535,
+        163834,
+        163838,
+        163841,
+        471850,
+        471854,
+        471859,
+        524282,
+        524286,
+        524287,
+    ):
         for i in range(5):
-            for arm in (1, 0) if i % 2 == 0 else (0, 1):
+            for arm in (1, 0) if i % 2 != length % 2 else (0, 1):
                 start, end = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
                 start.record()
                 out = (reference, candidate)[arm]()
@@ -145,6 +167,7 @@ def main():
         # Include a length outside each dispatch boundary to stress the kernel directly.
         # fmt: off
         lengths = (
+            16385, 16387, 17505, 18967, 25231, 28933, *range(32489, 32500, 2), 32765, 32767,
             65533, 65535, 65537, 67001, 98303, 120009, 131071, 131073,
             *range(163841, 163848, 2), 205001, 262143, 262145, 368649, 413773,
             *range(471851, 471860, 2), *range(524279, 524290, 2),
@@ -153,6 +176,18 @@ def main():
         for seed in (831, 1729, 4365):
             for length in lengths:
                 measure_pv(length, seed)
+        for seed in (831, 1729, 4321, 9703):
+            for length in (
+                *range(32490, 32500, 2),
+                65534,
+                65538,
+                *range(163830, 163848, 2),
+                *range(471850, 471860, 2),
+                *range(524278, 524288, 2),
+                *random.Random(seed).sample(range(65536, 524288, 2), 35),
+            ):
+                if length % 8:
+                    measure_pv(length, seed)
         return
     m = create(args.path)
     decoders = m.decoders
@@ -175,7 +210,7 @@ def main():
         ),
         flush=True,
     )
-    gather, odd_pv = mimo_decode.gather, mimo_decode.odd_pv
+    gather, odd_pv, even_pv = mimo_decode.gather, mimo_decode.odd_pv, mimo_decode.even_pv
     for length, tokens in CASES:
         reqs = [request(m, length + i, tok) for i, tok in enumerate(tokens)]
         expected = []
@@ -192,14 +227,18 @@ def main():
         # The middle arm isolates the KV gather on the identical expert path.
         variants = ["reference", "experts", "both", "graph"]
         if length >= 16385:
-            variants.append("odd_pv")
+            variants.extend(("odd_pv", "both_pv"))
         for i in range(args.repeats):
             for name in variants if i % 2 == 0 else reversed(variants):
-                m.expert_graphs = graphs if name in ("graph", "odd_pv") else {}
+                m.expert_graphs = graphs if name in ("graph", "odd_pv", "both_pv") else {}
                 m.decoders = {} if name == "reference" else decoders
                 read = (lambda layer, address: layer[address]) if name == "experts" else gather
-                product = odd_pv if name == "odd_pv" else None
-                with patch.object(mimo_decode, "gather", read), patch.object(mimo_decode, "odd_pv", product):
+                with patch.multiple(
+                    mimo_decode,
+                    gather=read,
+                    odd_pv=odd_pv if name in ("odd_pv", "both_pv") else None,
+                    even_pv=even_pv if name == "both_pv" else None,
+                ):
                     torch.cuda.synchronize()
                     start = time.perf_counter()
                     times = []

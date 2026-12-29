@@ -133,3 +133,26 @@ def odd_pv(weights, values):
     _pv_segments[(32, parts * blocks)](weights, values, partials, n, parts, num_warps=2)
     _pv_finish[(256,)](partials, out, blocks, parts, num_warps=1)
     return out
+
+
+@triton.jit(do_not_specialize=["n"])
+def _insert_gap(V, OUT, n):
+    rows = tl.program_id(0) * 2 + tl.arange(0, 2)
+    cols = tl.arange(0, 512)
+    gap = n % 64
+    pad = 16 - n % 16
+    dest = rows + tl.where(rows >= gap, pad, 0)
+    x = tl.load(V + rows[:, None] * 1280 + cols[None, :])
+    tl.store(OUT + dest[:, None] * 512 + cols[None, :], x)
+
+
+def even_pv(weights, values):
+    # The reference starts the K reduction with a partial 64-position tile.
+    n = len(values)
+    gap = n % 64
+    pad = 16 - n % 16
+    scores = torch.cat((weights[..., :gap], weights.new_zeros((64, 1, pad)), weights[..., gap:]), dim=-1)
+    v = values.new_empty((n + pad, 4, 128))
+    v[gap : gap + pad].zero_()
+    _insert_gap[(n // 2,)](values, v, n, num_warps=2)
+    return torch.bmm(scores.view(4, 16, n + pad), v.transpose(0, 1)).view(1, 8192)

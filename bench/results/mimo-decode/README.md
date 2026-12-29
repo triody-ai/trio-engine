@@ -59,3 +59,20 @@ Run `python scripts/mimo_decode_bench.py . --pv-only` on a B300 with PyTorch 2.1
 | 524,287 | 20.645 [20.633, 20.665] | 1.009 [0.993, 1.011] | 20.46× |
 
 These five alternating pairs per length measure only the multiplication of probabilities by V in one layer. At 524,288 positions the last ten decode steps hit the odd path 45 times across nine global layers. Dispatch is limited to odd K in 16,385–32,767 or 65,535–524,287. The short variant matched three seeds at all six odd positions from 32,489 through 32,499. It failed at 40,959, so the gap between the ranges retains the original contraction. Nondefault workspace settings and deterministic execution also bypass the change.
+
+## Even lengths between eight-position boundaries
+
+At K mod 8 of 2, 4 or 6 the reference uses a different reduction. In cancellation tests, adding zeros solely at the beginning or end could change the result. Instead, insert zeros after the first K mod 64 positions so each later tile retains its original inputs. A Triton copy repacks the 512 value elements per position, then the batched matrix multiplication runs on an aligned length. The K positions in the model, the cache, and all softmax inputs are unchanged.
+
+The same `--pv-only` command covers [183 even-length cases](pv-even.jsonl) across four seeds, including two cancellation probes. All 1,499,136 outputs matched the original BF16 bits. Events include temporary allocation on the warm allocator, probability and V packing, and multiplication. The first measurement follows one call per arm, with five pairs in alternating order.
+
+| K | Reference median ms | Including packing ms | Speedup |
+|---:|---:|---:|---:|
+| 32,490 | 0.259 | 0.139 | 1.86× |
+| 65,534 | 0.479 | 0.187 | 2.57× |
+| 163,838 | 1.130 | 0.343 | 3.29× |
+| 471,854 | 3.206 | 0.895 | 3.58× |
+| 524,282 | 3.522 | 0.990 | 3.56× |
+| 524,286 | 3.526 | 1.037 | 3.40× |
+
+The enabled even ranges are 32,490–32,766 and 65,534–524,286, excluding multiples of eight. At 524,286, packing adds 512 MiB of V and 64 MiB of probabilities. The checkpoint-config benchmark has separate `graph`, `odd_pv`, and `both_pv` arms so the incremental gains can be checked independently. These measurements concern one layer, not a complete request.
