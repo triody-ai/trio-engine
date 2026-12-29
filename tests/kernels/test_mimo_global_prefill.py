@@ -55,6 +55,12 @@ def test_causal_dispatch(q, n, expected, monkeypatch):
         (512, 32770),
         (160, 32772),
         (160, 65534),
+        (235, 32770),
+        (235, 32772),
+        (235, 32774),
+        (236, 32770),
+        (236, 32772),
+        (236, 32774),
     ],
 )
 def test_causal_prefill_matches_bf16(q, n, monkeypatch):
@@ -74,7 +80,7 @@ def test_causal_prefill_matches_bf16(q, n, monkeypatch):
         assert mimo_global._compile(x.device) is not None
     actual = mimo._attend(x, kv, spec(), mask, None)
     assert torch.equal(ref.view(torch.uint8), actual.view(torch.uint8))
-    if q in (160, 512):
+    if q in (160, 235, 236, 512):
         # Adversarial cancellation exposes changes in BF16 contraction order.
         x[..., 0] = x[..., 127] = 256.0
         kv[:, :768:192] = 256.0
@@ -92,6 +98,29 @@ def test_causal_prefill_matches_bf16(q, n, monkeypatch):
         monkeypatch.delenv("TRIO_REFERENCE_KERNELS")
         actual = mimo._attend(x, kv, spec(), mask, None)
         assert torch.equal(ref.view(torch.uint8), actual.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "q,k,padding",
+    [
+        (235, 32770, 14),
+        (236, 32772, 12),
+        (235, 32773, 0),
+        (236, 32775, 0),
+        (236, 32776, 0),
+        (235, 31998, 0),
+        (234, 32770, 0),
+        (237, 32770, 0),
+    ],
+)
+def test_preview_pitch(q, k, padding):
+    from trio_engine.kernels import mimo_global
+
+    x = torch.empty((q, 4, 16, 192), device="meta", dtype=torch.bfloat16)
+    key = x.new_empty((k, 1280))[:, :768]
+    scores = mimo_global.project(x, key)
+    assert scores.shape == (64, q, k)
+    assert scores.stride(1) == k + padding
 
 
 def test_reference_fallback_when_nvrtc_is_missing(monkeypatch):
