@@ -48,7 +48,7 @@ read. The benchmark creates its own random weights and KV pages.
 
 ```sh
 PYTHONPATH=python python -m pytest -q tests/kernels/test_mimo_prefill.py
-PYTHONPATH=python python scripts/mimo_prefill_bench.py /path/to/MiMo-V2.6-Flash-RL
+PYTHONPATH=python python scripts/mimo_native_prefill_bench.py /path/to/MiMo-V2.6-Flash-RL
 ```
 
 Each preview is a synthetic 512-row append followed by a 160-row tail.
@@ -114,7 +114,7 @@ Run the previous tests and the following paired benchmark on the same
 model configuration. The benchmark asserts the direct path is active.
 
 ```sh
-PYTHONPATH=python python scripts/mimo_prefill_bench.py /path/to/MiMo-V2.6-Flash-RL --repeats 3 --direct
+PYTHONPATH=python python scripts/mimo_native_prefill_bench.py /path/to/MiMo-V2.6-Flash-RL --repeats 3 --direct
 ```
 
 [Direct versus packed samples](grouped.jsonl) use two seeds with three
