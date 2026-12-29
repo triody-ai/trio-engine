@@ -47,7 +47,7 @@ TRIO_MIMO_ONLINE_PREFILL=fold4 .mimo/bin/trio serve XiaomiMiMo/MiMo-V2.6-Flash-R
 
 The folded kernel requires more than 65,536 prior positions. Raising the
 context limit alone does not provide this history. See the [replay
-protocol](../../bench/harness_replay/README.md#compare-single-frame-prefill)
+protocol](https://github.com/triody-ai/trio-engine/blob/mimo-flash-duplex/bench/harness_replay/README.md#compare-single-frame-prefill)
 for the shape restrictions and quality checks.
 
 ## Retention and replay

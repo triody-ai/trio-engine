@@ -122,6 +122,15 @@ This changes rounding again. Shorter histories use the original online
 path when eligible. `fold4_requested` records the requested setting even
 if the trace never reaches that length.
 
+For the same server configuration with folded history, run the replay
+from the repository root after rebuilding the native extension with
+`maturin develop --release` in the active environment.
+
+```sh
+TRIO_MIMO_ONLINE_PREFILL=fold4 python bench/harness_replay/replay.py "$TACO_TRACE" \
+    --native "$CHECKPOINT" --context 524288 --max-num-batched-tokens 1024
+```
+
 Set `TRIO_MIMO_ONLINE_PREFILL=fold4-b3` to batch groups of three full
 history blocks in one cuDNN call. This experimental mode uses the same
 block boundaries and merge order as `fold4`. It activates only for
