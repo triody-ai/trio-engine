@@ -79,3 +79,47 @@ normalizations. Both arms must run the original odd-width PV on the
 same 9 or 54 full-chunk calls. All 39 finite logits vectors and greedy
 IDs must match. Session timing uses synchronized wall milliseconds and
 absolute peak allocation, as in [the four-arm replay](growth.md#reproduce).
+
+## H, recompute scores for all three consumers
+
+The [ordered kernels](../../../scripts/mimo_global_ordered.py) use three QK
+passes. They compute a maximum, sum exponentials with that fixed maximum,
+then regenerate and round probabilities inside PV. No score or probability
+matrix crosses kernel boundaries. This increases dot products and KV reads.
+The output pass has a long serial loop and the register count can limit
+occupancy. H is a separate experiment. It never calls F, E or G.
+
+Each statistics program owns 128 rows and 32 logical lanes per row.
+The rows share the alignment of the original unpadded score row. Each
+lane visits its optional scalar prefix, then groups of four values in
+two pairs every 4,096 columns, then up to four scalar tail values. Two
+32-way reductions use distances 16, 8, 4, 2, 1. Reordering those sums or
+updating the maximum during summation can change BF16 probabilities.
+The PV pass inserts a gap after the leading partial tile and extends
+the loop to a multiple of 64. Even K divisible by eight but not sixteen
+and unaligned short chunks still depend on matching cuBLAS grouping.
+
+At Q512, H holds 32 partials and two FP32 values per row, 4,456,448 bytes
+across all heads. The largest A score tensor in the full growth fixture
+takes 34,343,485,440 bytes. These counts exclude input packing, outputs
+and other model allocations. Offline Triton 3.8 and ptxas 13.3 compiled
+28 shapes for SM103a without spills. The odd-width sum uses 248 registers
+per thread. GPU correctness and performance remain unverified.
+
+Use the same environment as F. First run the standalone comparison.
+Only use the session command after assembling the native checkout above.
+
+```sh
+PYTHONPATH=python python scripts/mimo_global_max.py --ordered
+PYTHONPATH="$tmp/python:$tmp/scripts" python scripts/mimo_global_max.py --ordered --turn "$MODEL_DIR"
+```
+
+Each layer compares FP32 statistics, BF16 probabilities and the output
+against A, including the specialization without diagnostic loads. H reads
+A's probability matrix for the diagnostic and reports counts per output
+block. It does not allocate another score matrix. The stress gate covers
+a late NaN, cancellation, and a BF16 subnormal. A mismatch stops timing.
+The session checks native MiMo with compact KV, all 126 replacements,
+the nine Q89 bypasses and the 39 distributions and greedy choices. Seeds,
+timing and peak conventions match F above. The session runs after the
+standalone diagnostics release their tensors.

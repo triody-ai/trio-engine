@@ -308,3 +308,50 @@ def test_block_maxima_match_native_pitch_on_live_shapes(growth, total):
         assert scores.shape == (64, q, n)
         assert scores.stride() == (q * (n + pad), n + pad, 1)
         assert scores.storage_offset() == (0 if n % 2 else pad)
+
+
+@pytest.mark.parametrize("total", [471859, 524288])
+def test_ordered_launches_cover_live_rows(growth, total, monkeypatch):
+    import sys
+    from unittest.mock import MagicMock
+
+    import mimo_global_max as trial
+
+    kernels = SimpleNamespace(_stats=MagicMock(), _finish=MagicMock(), _output=MagicMock())
+    monkeypatch.setitem(sys.modules, "mimo_global_ordered", kernels)
+    rows = list(growth.replay(total))[-8:]
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda x: x.is_meta))
+    with torch.device("meta"):
+        for q, n in growth.shapes(rows):
+            x = torch.empty((q, 13568), dtype=torch.bfloat16)[:, :12288].view(q, 4, 16, 192)
+            k, v = x.new_empty((n, 1280)).split((768, 512), -1)
+            assert trial.ordered(x, k, v).shape == (q, 8192)
+            (grid,) = kernels._stats.__getitem__.call_args.args
+            args = kernels._stats.__getitem__.return_value.call_args.args
+            m, groups, odd, block = args[6:10]
+            assert m == 16 * q and odd == bool(n % 2)
+            assert grid[1:] == (32, 4) and args[2].shape == (64 * q, 32)
+            # Every query in a program must share the logical alignment of its first row.
+            mapped = set()
+            for p in range(grid[0]):
+                for j in range(block):
+                    row = (p // groups * block + j) * groups + p % groups
+                    if row < m:
+                        assert row * n % 4 == (p % groups) * n % 4 and row not in mapped
+                        mapped.add(row)
+            assert len(mapped) == m
+            assert kernels._output.__getitem__.call_args.args == (((m + block - 1) // block, 4),)
+        with pytest.raises(AssertionError):
+            trial.ordered(x[:89], k, v)
+    assert kernels._stats.__getitem__.call_count == kernels._finish.__getitem__.call_count == 28
+    assert kernels._output.__getitem__.call_count == 14
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q,n", [(512, 32008), (512, 32007), (512, 32006), (305, 32015), (336, 32004)])
+def test_ordered_recompute_matches_native(growth, q, n):
+    import mimo_global_max as trial
+
+    run = trial.layer(q, n, stream=True)
+    run("A")
+    run("H")

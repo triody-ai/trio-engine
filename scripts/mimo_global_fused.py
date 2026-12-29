@@ -148,20 +148,27 @@ def shapes(rows):
                 yield 512, k
 
 
-def turns(seed, path, *, project_max=None, bk32=False):
+def turns(seed, path, *, project_max=None, ordered=None, bk32=False):
     import mimo_kv_bench as bench
 
     from trio_engine.kernels import mimo_odd_pv
 
-    assert not (bk32 and project_max)
-    arms = "AF" if project_max else "AEG" if bk32 else "AE"
+    assert sum(map(bool, (bk32, project_max, ordered))) <= 1
+    arms = "AEG" if bk32 else "AE"
+    if ordered or project_max:
+        arms = "AH" if ordered else "AF"
     torch.manual_seed(seed)
     model = native.MiMo(path, dtype=torch.bfloat16, tokens_per_page=4, compact_kv=True)
     assert len(model.specs) == 48 and model.cfg.max_position >= bench.CAPACITY
+    if ordered:
+        assert bench.tr is native and model.compact_kv and model.tpp == 4
+        assert model.step.__module__ == native.__name__ and model.step.__qualname__ == "MiMo.step"
+        assert sum(not spec.window for spec in model.specs) == 9
+        bench.emit(executor=f"{type(model).__module__}.{type(model).__name__}", seed=seed, source=native.__file__)
     pages, state = bench.allocate(model)
     for total in (471859, 524288):
         rows = list(replay(total))[-8:]
-        run = session(bench, model, pages, state, rows, fused=project_max or fused)
+        run = session(bench, model, pages, state, rows, fused=ordered or project_max or fused)
         widths = [k for _, k in shapes(rows) for _ in range(9)]
         original = mimo_odd_pv.odd_pv
 
@@ -175,7 +182,7 @@ def turns(seed, path, *, project_max=None, bk32=False):
 
             with patch.object(mimo_odd_pv, "odd_pv", record):
                 result = run(arm)
-            assert calls == ([] if arm in "EG" else widths)
+            assert calls == ([] if arm in "EGH" else widths)
             return result
 
         measure(seed, total, "session", arms, checked)

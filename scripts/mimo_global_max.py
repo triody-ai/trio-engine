@@ -3,6 +3,7 @@
 import argparse
 import functools
 import gc
+import math
 
 import torch
 from mimo_global_fused import compile_stats, turns
@@ -95,7 +96,86 @@ def check(x, k, v):
     return y
 
 
-def layer(q, n):
+def ordered(x, k, v, *, expected=None):
+    from mimo_global_ordered import _finish, _output, _stats
+
+    q, n = len(x), len(k)
+    assert 128 <= q <= 512 and 32000 <= n <= 524288
+    assert x.is_cuda and x.device == k.device == v.device
+    assert x.dtype == k.dtype == v.dtype == torch.bfloat16
+    assert x.shape == (q, 4, 16, 192)
+    assert k.shape == (n, 768) and v.shape == (n, 512)
+    assert k.stride() == v.stride() == (1280, 1)
+    tx = x.permute(1, 2, 0, 3).contiguous()
+    rows, m, bm = 64 * q, 16 * q, 128
+    phases = 4 // math.gcd(4, n)
+    part = x.new_empty((rows, 32), dtype=torch.float32)
+    mx = x.new_empty((rows,), dtype=torch.float32)
+    den = torch.empty_like(mx)
+    y = x.new_empty((4, m, 128))
+    blocks = math.ceil(m / bm)
+    wrong = pitch = extra = None
+    if expected is not None:
+        pitch, extra = expected.stride(1), expected.size(-1) - n
+        assert expected.shape[:2] == (64, q) and expected.stride() == (q * pitch, pitch, 1)
+        wrong = x.new_full((4 * blocks,), -1, dtype=torch.int32)
+    grid = (phases * math.ceil(m / (phases * bm)), 32, 4)
+    odd = bool(n % 2)
+    for is_sum, result in [(False, mx), (True, den)]:
+        _stats[grid](
+            tx, k, part, mx, q, n, m, phases, odd, bm, is_sum, num_warps=8, num_stages=1, enable_reflect_ftz=False
+        )
+        _finish[(rows // 32,)](part, result, rows, 32, is_sum, num_warps=4, num_stages=1, enable_reflect_ftz=False)
+    _output[(blocks, 4)](
+        tx,
+        k,
+        v,
+        mx,
+        den,
+        y,
+        expected,
+        wrong,
+        pitch,
+        extra,
+        q,
+        n,
+        m,
+        odd,
+        bm,
+        32,
+        num_warps=8,
+        num_stages=1,
+        enable_reflect_ftz=False,
+    )
+    out = y.view(4, 16, q, 128).permute(2, 0, 1, 3).reshape(q, -1)
+    if expected is None:
+        return out
+    assert not wrong.count_nonzero().item()
+    return out, torch.stack((mx, den), dim=1)
+
+
+def check_ordered(x, k, v, *, stress=False):
+    # Retain only A's scores. Compare probabilities inside H without allocating a second matrix.
+    q, n = len(x), len(k)
+    raw = op.project(x, k)
+    stats = x.new_empty((q * 64, 2), dtype=torch.float32)
+    kernel = compile_stats(x.device)
+    kernel(grid=(q * 64, 1, 1), block=(256, 1, 1), args=[raw, n, q, raw.stride(1), stats])
+    weights = op.normalize(raw)
+    assert weights is not None
+    if stress:
+        assert weights[16, 2, 1].view(torch.int16).item() == 66
+    expected = combine(weights, v)
+    out, actual = ordered(x, k, v, expected=weights)
+    assert torch.equal(actual.view(torch.int32), stats.view(torch.int32))
+    exact(expected, out)
+    exact(expected, ordered(x, k, v))
+    return expected
+
+
+def layer(q, n, *, stream=False):
+    verify = check_ordered if stream else check
+    candidate = ordered if stream else attend
     x = torch.randn((q, 13568), device="cuda", dtype=torch.bfloat16)[:, :12288].view(q, 4, 16, 192)
     assert native._use_global_prefill(SPEC, x, n, None)
     k, v = x.new_empty((n, 1280)).normal_().split((768, 512), -1)
@@ -110,20 +190,29 @@ def layer(q, n):
     k[:16, 1] = -(2**32)
     i = torch.arange(16, device=k.device)
     k[i, i + 2] = 1
+    if stream:
+        # A rounds the probability of key 1 to a BF16 subnormal.
+        x[2, 1, 0] = 0
+        x[2, 1, 0, 0] = 1
+        k[:, 192] = -1216
+        k[0, 192] = 0
     k[-1] = torch.nan
-    assert torch.isfinite(check(x, k, v)[:-1]).all()
+    stress = check_ordered(x, k, v, stress=True) if stream else check(x, k, v)
+    assert torch.isfinite(stress[:-1]).all()
+    del stress
     k.normal_()
     x.normal_()
-    expected = check(x, k, v)
+    expected = verify(x, k, v)
     assert torch.isfinite(expected).all()
 
     def run(arm):
+        assert arm in ("A", "H" if stream else "F")
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         before = torch.cuda.memory_allocated()
         start, stop = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         start.record()
-        got = attend(x, k, v) if arm == "F" else combine(op.normalize(op.project(x, k)), v)
+        got = candidate(x, k, v) if arm != "A" else combine(op.normalize(op.project(x, k)), v)
         stop.record()
         stop.synchronize()
         peak = torch.cuda.max_memory_allocated() - before
@@ -137,19 +226,24 @@ def layer(q, n):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--turn", metavar="MODEL_DIR", help="load #88 synthetic weights after the layer checks")
+    parser.add_argument("--ordered", action="store_true", help="compare A to H, recomputing QK without a score matrix")
     args = parser.parse_args()
     if not __debug__ or not torch.cuda.is_available() or torch.__version__ != "2.14.0+cu130":
         parser.error("requires B300, PyTorch 2.14.0+cu130 and enabled assertions")
     assert torch.cuda.get_device_capability() == (10, 3) and op.available(torch.device("cuda:0"))
+    arms = "AH" if args.ordered else "AF"
     for seed in (831, 1729):
         torch.manual_seed(seed)
         for total in (471859, 524288):
             for q, n in shapes(list(replay(total))[-8:]):
-                measure(seed, total, (q, n), "AF", layer(q, n))
+                measure(seed, total, (q, n), arms, layer(q, n, stream=args.ordered))
         torch.cuda.empty_cache()
     if args.turn:
         for seed in (831, 1729):
-            turns(seed, args.turn, project_max=attend)
+            if args.ordered:
+                turns(seed, args.turn, ordered=ordered)
+            else:
+                turns(seed, args.turn, project_max=attend)
             gc.collect()
             torch.cuda.empty_cache()
 
