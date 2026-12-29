@@ -218,6 +218,27 @@ def _calibrated(device, matrices, wide, narrow):
     return True
 
 
+@torch.inference_mode()
+def _route_matches(device, route):
+    """Check FP32 reduction order independently of the expert projections."""
+    rng = torch.Generator(device=device).manual_seed(1523)
+    scores = torch.randn(16, 256, device=device, generator=rng, dtype=torch.float32).sigmoid()
+    scores[0].zero_()
+    scores[1].fill_(0.5)
+    scores[2].mul_(1e-21)
+    bias = torch.randn(scores.shape, device=device, generator=rng, dtype=torch.float32)
+    expected, actual = [], []
+    for row, correction in zip(scores.split(1), bias.split(1), strict=True):
+        ids = (row + correction).topk(8, sorted=False).indices
+        mix = row.gather(1, ids)
+        mix = mix / (mix.sum(-1, keepdim=True) + 1e-20)
+        ordered, order = ids.sort()
+        got, weights = route(ids, row)
+        expected.extend((ordered.view(torch.uint8), mix.gather(1, order).view(torch.uint8)))
+        actual.extend((got.view(torch.uint8), weights.view(torch.uint8)))
+    return torch.equal(torch.cat(expected, dim=1), torch.cat(actual, dim=1))
+
+
 def bind(device, views, decode, combine):
     """Call at construction, before graph capture. Other layouts keep the native decoder."""
     if (
@@ -256,7 +277,7 @@ def bind(device, views, decode, combine):
 
     ready = {id(m): m for m in views.values()}
 
-    def fused(x, ids, mix, matrices):
+    def fused(x, ids, mix, matrices, *, ordered=False):
         if (
             id(matrices) not in ready
             or x.shape != (1, 4096)
@@ -273,12 +294,22 @@ def bind(device, views, decode, combine):
             or torch.cuda.current_device() != device.index
         ):
             return decode(x, ids, mix, matrices)
-        ids, order = ids.sort()
-        mix = mix.gather(1, order)
+        if not ordered:
+            ids, order = ids.sort()
+            mix = mix.gather(1, order)
         y = _projections(wide, narrow, x, ids, matrices)[-1]
         out = torch.empty_like(x)
         combine[(16,)](y, mix, out, 4096, enable_fp_fusion=False)
         return out
 
+    # A route check failure leaves the calibrated projections usable.
+    try:
+        from .mimo_decode import route
+
+        with torch.cuda.device(device):
+            if _route_matches(device, route):
+                fused.route = route
+    except (ImportError, OSError, RuntimeError, triton.TritonError):
+        pass
     fused.fused110 = True
     return fused

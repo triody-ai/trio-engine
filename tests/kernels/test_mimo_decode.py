@@ -268,10 +268,27 @@ def test_compiler_failure_or_calibration_mismatch_keeps_original_decoder(monkeyp
     monkeypatch.setattr(mimo_fused, "_calibrated", lambda *args: False)
     assert mimo_fused.bind(device, dict.fromkeys(range(47)), bank, None) is bank
     assert attempted == ["ptxas-blackwell"]
+    if error is None:
+        # Failure to compile or validate routing must not disable expert projection.
+        class TritonError(Exception):
+            pass
+
+        sys.modules["triton"].TritonError = TritonError
+        monkeypatch.setitem(sys.modules, "trio_engine.kernels.mimo_decode", SimpleNamespace(route=object()))
+        monkeypatch.setattr(mimo_fused, "_calibrated", lambda *args: True)
+
+        def failed(*_):
+            raise TritonError("route compilation")
+
+        for result in (failed, lambda *_: False):
+            monkeypatch.setattr(mimo_fused, "_route_matches", result)
+            candidate = mimo_fused.bind(device, dict.fromkeys(range(47)), bank, None)
+            assert candidate.fused110 and not hasattr(candidate, "route")
+    before = attempted.copy()
     monkeypatch.setattr(torch.backends.cuda, "preferred_blas_library", lambda: SimpleNamespace(name="Cublaslt"))
     monkeypatch.setattr(mimo_fused, "_calibrated", lambda *args: True)
     assert mimo_fused.bind(device, dict.fromkeys(range(47)), bank, None) is bank
-    assert attempted == ["ptxas-blackwell"]
+    assert attempted == before
 
 
 @pytest.mark.skipif(
@@ -363,3 +380,98 @@ def test_append_window_graph_preserves_every_bf16_bit_and_wrapped_slot():
         expected[slot] = current
         assert torch.equal(graph().view(torch.int16), kv.view(torch.int16))
         assert torch.equal(ring.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("fault", [None, "id", "sign"])
+def test_route_checks_both_destinations_and_fp32_rounding(fault):
+    from trio_engine.kernels import mimo_fused
+
+    def route(ids, scores):
+        ordered, order = ids.sort()
+        mix = scores.gather(1, ids)
+        mix = (mix / (mix.sum(-1, keepdim=True) + 1e-20)).gather(1, order)
+        if fault == "id":
+            ordered[0, 1] ^= 1
+        if fault == "sign":
+            mix[0, 0] *= -1
+        return ordered, mix
+
+    state = torch.random.get_rng_state()
+    assert mimo_fused._route_matches(torch.device("cpu"), route) is (fault is None)
+    assert torch.equal(state, torch.random.get_rng_state())
+
+
+@pytest.mark.parametrize(
+    "top,norm,scale,optimized",
+    [(8, True, None, True), (4, True, None, False), (8, False, None, False), (8, True, 0.7, False)],
+)
+def test_single_row_route_keeps_other_transforms(monkeypatch, top, norm, scale, optimized):
+    # Exercise dispatch on CPU with an observable stand-in for a calibrated kernel.
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    cfg = dict(num_experts_per_tok=top, norm_topk_prob=norm, routed_scaling_factor=scale)
+    weights = {
+        "gate.weight": torch.arange(256).float().view(-1, 1) / 32,
+        "gate.e_score_correction_bias": torch.zeros(256),
+    }
+    x = torch.ones(1, 1)
+    seen = []
+
+    def decode(x, ids, mix, matrices, *, ordered=False):
+        seen.append(ordered)
+        return mix
+
+    def route(ids, scores):
+        ordered, order = ids.sort()
+        mix = scores.gather(1, ids)
+        return ordered, (mix / (mix.sum(-1, keepdim=True) + 1e-20)).gather(1, order)
+
+    decode.route = route
+    got = mimo._mlp(x, weights, "", cfg, None, decoder=(decode, None))
+    assert seen == [optimized]
+    scores = weights["gate.weight"].T.sigmoid()
+    ids = scores.topk(top, sorted=False).indices
+    expected = scores.gather(1, ids)
+    if norm:
+        expected = expected / (expected.sum(-1, keepdim=True) + 1e-20)
+    if scale is not None:
+        expected *= scale
+    if optimized:
+        expected = expected.gather(1, ids.argsort())
+    assert torch.equal(got, expected)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() != (10, 3)
+    or torch.__version__ != "2.14.0+cu130"
+    or "B300" not in torch.cuda.get_device_name(),
+    reason="B300, calibrated FP32 reduction",
+)
+@torch.inference_mode()
+def test_route_preserves_ties_and_fp32_weights_across_replays():
+    from trio_engine.graph import Captured
+    from trio_engine.kernels import mimo_decode, mimo_fused
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    assert mimo_fused._route_matches(dev, mimo_decode.route)
+    rng = torch.Generator(device=dev).manual_seed(1523)
+    scores = torch.randn((64, 256), device=dev, generator=rng).sigmoid()
+    bias = torch.randn(scores.shape, device=dev, generator=rng) * 0.1
+    scores[0].zero_()
+    scores[1].fill_(0.5)
+    scores[2].mul_(1e-21)
+    scores[3].mul_(1e-38)
+    bias[:4].zero_()
+    bias[4:8] = 1 - scores[4:8]
+    ids = torch.arange(8, device=dev)[None]
+    row = scores[:1].clone()
+    graph = Captured(mimo_decode.route, (ids, row))
+    for s, b in zip(scores.split(1), bias.split(1), strict=True):
+        row.copy_(s)
+        ids.copy_((s + b).topk(8, sorted=False).indices)
+        ordered, order = ids.sort()
+        mix = s.gather(1, ids)
+        expected = (mix / (mix.sum(-1, keepdim=True) + 1e-20)).gather(1, order)
+        actual, weights = graph()
+        assert torch.equal(actual, ordered)
+        assert torch.equal(weights.view(torch.int32), expected.view(torch.int32))

@@ -362,6 +362,22 @@ def _mlp(x, weights, name, c, table, decoder=None, *, prefill=None):
     scores = F.linear(x.float(), weights[name + "gate.weight"]).sigmoid()
     # The correction bias affects membership only.
     ids = (scores + weights[name + "gate.e_score_correction_bias"]).topk(top, sorted=False).indices
+    if (
+        decoder is not None
+        and scores.shape == (1, 256)
+        and ids.shape == (1, 8)
+        and scores.is_cuda
+        and top == 8
+        and c["norm_topk_prob"]
+        and c.get("routed_scaling_factor") is None
+        and scores.dtype == torch.float32
+        and scores.is_contiguous()
+        and ids.is_contiguous()
+        and (route := getattr(decoder[0], "route", None)) is not None
+    ):
+        decode, matrices = decoder
+        ordered, mix = route(ids, scores)
+        return decode(x, ordered, mix, matrices, ordered=True)
     mix = scores.gather(1, ids)
     if top > 1 and c["norm_topk_prob"]:
         mix = mix / (mix.sum(-1, keepdim=True) + 1e-20)
