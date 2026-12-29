@@ -46,6 +46,18 @@ The loader uses a private PyTorch API, so the version check is intentional.
 An unavailable compiler or module loader leaves the scores untouched and
 uses the original PyTorch path. A launch error propagates to the caller.
 
+## Odd-width accumulation
+
+The [odd-width decoder check](odd-pv.jsonl) compares two ways to add
+zero terms in registers. The new kernel reads contiguous groups from
+the probability row and inserts zeros with a register permutation.
+Both paths use 16-wide products with eight real inputs. Three warm
+alternating pairs at 471,859 positions lowered mean prefill from 978 ms
+to 905 ms and the turn from 1,339 to 1,267 ms. At 32,499 positions the
+change was 185 to 180 ms for prefill and 397 to 394 ms for the turn.
+All 10,985,472 sampled logits matched. This check also repeated all 98
+random and cancellation-sensitive PV cases with no differences.
+
 ## Causal masking
 
 The normalized row has at most 511 future columns. Initialize only those
