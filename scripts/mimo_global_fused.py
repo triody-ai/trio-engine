@@ -52,7 +52,7 @@ def compile_stats(device, src=None):
         return _cuda_load_module(binary, ["normalize"])["normalize"]
 
 
-def apply(scores, v, check=None):
+def apply(scores, v, check=None, *, bk=64):
     from mimo_global_fused_pv import consume
 
     h, q, k = scores.shape
@@ -63,14 +63,14 @@ def apply(scores, v, check=None):
     stats = scores.new_empty(h * q, 2, dtype=torch.float32)
     kernel = compile_stats(scores.device)
     kernel(grid=(h * q, 1, 1), block=(256, 1, 1), args=[scores, k, q, pitch, stats])
-    return consume(scores, v, stats, check)
+    return consume(scores, v, stats, check, bk=bk)
 
 
-def fused(x, k, v):
-    return apply(op.project(x, k), v)
+def fused(x, k, v, *, bk=64):
+    return apply(op.project(x, k), v, bk=bk)
 
 
-def check(scores, v, stress):
+def check(scores, v, stress, *, bk=64):
     if stress:
         # These probabilities are smaller than the minimum normal BF16.
         scores[:, 0, :] = -1216
@@ -87,7 +87,7 @@ def check(scores, v, stress):
     expected = combine(weights, v)
     trace = scores.new_empty((h, q, scores.stride(1)))[..., :k]
     trace.fill_(torch.finfo(trace.dtype).max)
-    exact(expected, apply(scores, v, trace))
+    exact(expected, apply(scores, v, trace, bk=bk))
     exact(weights, trace)
     if stress:
         assert trace[0, 0, 1].view(torch.int16).item() == 66
@@ -97,16 +97,27 @@ def check(scores, v, stress):
     # Triton specializes the timed kernel separately when CHECK is None.
     if stress:
         scores[:, :-1, -1] = torch.nan
-    exact(expected, apply(scores, v))
+    exact(expected, apply(scores, v, bk=bk))
     return expected
 
 
-def layer(q, n):
+def layer(q, n, *, bk32=False):
     x = torch.randn((q, 13568), device="cuda", dtype=torch.bfloat16)[:, :12288].view(q, 4, 16, 192)
     assert native._use_global_prefill(SPEC, x, n, None)
     k, v = x.new_empty((n, 1280)).normal_().split((768, 512), -1)
+    if bk32:
+        # A uniform stress row cancels the first two terms. Check signed zeros too.
+        saved = v[:, :2].clone()
+        v[:, 0] = -0.0
+        v[:, 1] = 0.0
+        v[0, 1], v[1, 1] = 1.0, -1.0
     check(op.project(x, k), v, True)
+    if bk32:
+        check(op.project(x, k), v, True, bk=32)
+        v[:, :2].copy_(saved)
     expected = check(op.project(x, k), v, False)
+    if bk32:
+        exact(expected, check(op.project(x, k), v, False, bk=32))
 
     def run(arm):
         torch.cuda.synchronize()
@@ -115,7 +126,11 @@ def layer(q, n):
         start, stop = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         start.record()
         raw = op.project(x, k)
-        got = apply(raw, v) if arm == "E" else combine(op.normalize(raw), v)
+        if arm == "A":
+            got = combine(op.normalize(raw), v)
+        else:
+            assert arm == "E" or (arm == "G" and bk32)
+            got = apply(raw, v, bk=32 if arm == "G" else 64)
         stop.record()
         stop.synchronize()
         peak = torch.cuda.max_memory_allocated() - before
@@ -133,11 +148,13 @@ def shapes(rows):
                 yield 512, k
 
 
-def turns(seed, path, *, project_max=None):
+def turns(seed, path, *, project_max=None, bk32=False):
     import mimo_kv_bench as bench
 
     from trio_engine.kernels import mimo_odd_pv
 
+    assert not (bk32 and project_max)
+    arms = "AF" if project_max else "AEG" if bk32 else "AE"
     torch.manual_seed(seed)
     model = native.MiMo(path, dtype=torch.bfloat16, tokens_per_page=4, compact_kv=True)
     assert len(model.specs) == 48 and model.cfg.max_position >= bench.CAPACITY
@@ -158,31 +175,36 @@ def turns(seed, path, *, project_max=None):
 
             with patch.object(mimo_odd_pv, "odd_pv", record):
                 result = run(arm)
-            assert calls == ([] if arm == "E" else widths)
+            assert calls == ([] if arm in "EG" else widths)
             return result
 
-        measure(seed, total, "session", "AF" if project_max else "AE", checked)
+        measure(seed, total, "session", arms, checked)
 
 
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--turn", metavar="MODEL_DIR", help="load #88 synthetic weights after the layer checks")
+    parser.add_argument("--bk32", action="store_true", help="include 32-key G tiles alongside E on odd Q512 chunks")
     args = parser.parse_args()
     if not __debug__ or not torch.cuda.is_available() or torch.__version__ != "2.14.0+cu130":
         parser.error("requires B300, PyTorch 2.14.0+cu130 and enabled assertions")
     assert torch.cuda.get_device_capability() == (10, 3) and op.available(torch.device("cuda:0"))
+    arms = "AEG" if args.bk32 else "AE"
     for seed in (831, 1729):
         torch.manual_seed(seed)
         for total in (471859, 524288):
             for q, n in shapes(list(replay(total))[-8:]):
-                measure(seed, total, (q, n), "AE", layer(q, n))
+                measure(seed, total, (q, n), arms, layer(q, n, bk32=args.bk32))
         for n in (32489, 471849):
             measure(seed, n + 10, (160, n), "AE", layer(160, n))
+        if args.bk32:
+            for n in (32001, 32031, 32033, 524287):
+                measure(seed, n, (512, n), arms, layer(512, n, bk32=True))
         torch.cuda.empty_cache()
     if args.turn:
         for seed in (831, 1729):
-            turns(seed, args.turn)
+            turns(seed, args.turn, bk32=args.bk32)
             gc.collect()
             torch.cuda.empty_cache()
 

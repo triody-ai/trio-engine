@@ -54,3 +54,42 @@ After one warm-up per arm, report five alternating pairs using the same
 [timing and peak conventions](growth.md#reproduce). The optional session
 checks the exact replacement sequence, all 39 finite output distributions
 and greedy IDs. A failed assertion invalidates the comparison.
+
+## Compare 32 and 64 keys per PV tile
+
+```sh
+PYTHONPATH=python python scripts/mimo_global_fused.py --bk32
+PYTHONPATH="$tmp/python:$tmp/scripts" python scripts/mimo_global_fused.py --bk32 --turn "$MODEL_DIR"
+```
+
+For Q512 this adds arm G to A and E, keeping the same inputs, 128 rows,
+four warps, three pipeline stages and eight-product groups. Only G uses
+32 keys per tile. Q160 retains A/E. The separate [QK experiment](max.md)
+never runs in these commands. Each arm warms up once, then runs five
+times in rotating order. The seven fixture widths plus 32001, 32031,
+32033 and 524287 receive the full probability and output checks.
+The stress run also includes signed zero and a cancelling pair of V
+values on uniform attention. The session requires G and E to replace
+the same ordered 9 or 54 calls and match A on all 39 distributions.
+
+The first gap starts at K mod 32 and ends at the next multiple of eight.
+A 32-key boundary can coincide with the end of this gap. Stopping G at
+the next 32-key boundary would drop four all-zero groups whenever
+K mod 64 is below 32, including K = 521027. G therefore rounds the loop
+limit to a multiple of 64, keeping masks based on the logical K.
+
+Offline compilation with Triton 3.8.0 and ptxas 13.3 for SM103a produced
+the following assembler reports across the 11 Q512 widths. The timed
+specializations disable the trace. Tracing changes register pressure.
+
+| PV specialization | Registers/thread | Shared bytes | Spill stores / loads (bytes) |
+|---|---:|---:|---:|
+| E | 255 | 114704 | 84 / 84 |
+| G | 168 | 57360 | 0 / 0 |
+| E with trace | 255 | 114704 | 2416 / 3012 |
+| G with trace | 255 | 57360 | 408 / 420 |
+
+The untraced E kernel's machine instructions matched the earlier build
+byte for byte. The smaller tile increases loop iterations, so the spill
+reduction alone does not establish a speedup. The GPU numerical and
+timing comparisons remain pending.

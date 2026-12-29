@@ -20,7 +20,9 @@ def _consume(W, V, Y, STATS, CHECK, K, M, SW, BM: tl.constexpr, BK: tl.constexpr
     gap = K % 32
     u = tl.arange(0, BK)
     p = tl.arange(0, BK * 2)
-    for i in range(0, K, BK):
+    # Both tile sizes must include the same final all-zero MMA groups.
+    stop = (K + 63) // 64 * 64 if BK == 32 else K
+    for i in range(0, stop, BK):
         ix = i + u
         src = tl.where(ix < gap, ix, ix - padding)
         valid = ((ix < gap) | (ix >= gap + padding)) & (src < K)
@@ -43,9 +45,10 @@ def _consume(W, V, Y, STATS, CHECK, K, M, SW, BM: tl.constexpr, BK: tl.constexpr
     tl.store(Y + row[:, None] * 128 + n[None, :], acc.to(tl.bfloat16))
 
 
-def consume(scores, v, stats, check):
+def consume(scores, v, stats, check, *, bk=64):
     _, q, k = scores.shape
     m, bm = 16 * q, 128 if q == 512 else 64
+    assert bk == 64 or (bk == 32 and q == 512)
     assert q in (160, 512) and m % bm == 0 and k % 2
     assert v.shape == (k, 512) and v.stride() == (1280, 1)
     assert stats.shape == (4 * m, 2) and stats.is_contiguous()
@@ -62,7 +65,7 @@ def consume(scores, v, stats, check):
         m,
         scores.stride(1),
         bm,
-        64,
+        bk,
         num_warps=4,
         num_stages=3,
         enable_reflect_ftz=False,

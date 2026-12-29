@@ -248,13 +248,15 @@ def test_fused_pv_uses_issued_odd_chunks(growth, total, widths):
 
 
 @pytest.mark.skipif(not B300, reason="requires B300")
-@pytest.mark.parametrize("q,n", [(160, 32001), (512, 32007)])
+@pytest.mark.parametrize("q,n", [(160, 32001), (512, 32007), (512, 32031), (512, 32033)])
 def test_fused_pv_matches_probabilities_and_output(growth, q, n):
     import mimo_global_fused as trial
 
-    run = trial.layer(q, n)
+    run = trial.layer(q, n, bk32=q == 512)
     run("A")
     run("E")
+    if q == 512:
+        run("G")
 
 
 @pytest.mark.parametrize("q,n", [(512, 550), (512, 551), (305, 543), (336, 516)])
