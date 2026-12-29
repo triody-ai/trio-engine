@@ -32,13 +32,11 @@ def compare(width, rows, seed):
     q = torch.randn((rows, 13568), device="cuda", dtype=torch.bfloat16)[:, :12288].view(rows, 64, 192)
     kv = torch.randn((width, 1280), device="cuda", dtype=q.dtype)
     mask = torch.arange(width, device="cuda")[None, :] > torch.arange(width - rows, width, device="cuda")[:, None]
-    probe = torch.empty((64, rows, width), device=q.device, dtype=q.dtype)
-    assert _use_global_prefill(SPEC, probe, None), "live prefill is unavailable"
+    assert _use_global_prefill(SPEC, q, len(kv), None), "live prefill is unavailable"
     from trio_engine.kernels import mimo_global
 
     with torch.cuda.device(q.device):
         assert mimo_global._compile(q.device) is not None, "NVRTC is unavailable"
-    del probe
     variant = {"reference": lambda: reference(q, kv, mask), "candidate": lambda: _attend(q, kv, SPEC, mask, None)}
     ref = variant["reference"]()
     actual = variant["candidate"]()

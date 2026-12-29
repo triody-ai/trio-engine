@@ -91,21 +91,19 @@ def _rows(batch, lengths, offsets, ppc, tpp, window):
             yield slice(lo, hi), (pages // ppc, pages % ppc, pos % tpp), mask
 
 
-def _use_global_prefill(spec, scores, sink):
+def _use_global_prefill(spec, q, width, sink):
     # _rows supplies a causal suffix for every non-windowed sequence.
     return (
         not spec.window
         and sink is None
-        and spec.dim == 192
-        and scores.shape[0] == 64
-        and 128 <= scores.shape[1] <= 512
-        and 16_384 <= scores.shape[2] <= 524_288
-        and scores.dtype == torch.bfloat16
-        and scores.is_cuda
-        and scores.is_contiguous()
+        and (spec.heads, spec.groups, spec.dim, spec.value_dim) == (64, 4, 192, 128)
+        and 128 <= len(q) <= 512
+        and 16_384 <= width <= 524_288
+        and q.dtype == torch.bfloat16
+        and q.is_cuda
         and not os.environ.get("TRIO_REFERENCE_KERNELS")
         and torch.__version__ == "2.14.0+cu130"
-        and torch.cuda.get_device_capability(scores.device) == (10, 3)
+        and torch.cuda.get_device_capability(q.device) == (10, 3)
     )
 
 
@@ -114,19 +112,20 @@ def _attend(q, kv, spec, mask, sink):
     groups, dim = spec.groups, spec.dim
     k, v = kv.split((groups * dim, groups * spec.value_dim), dim=-1)
     q = q.view(len(q), groups, spec.heads // groups, dim)
-    scores = torch.einsum("thrd,khd->hrtk", q, k.view(-1, groups, dim)).flatten(0, 1)
-    weights = None
-    if mask is not None and _use_global_prefill(spec, scores, sink):
-        from ..kernels.mimo_global import normalize
+    if mask is not None and _use_global_prefill(spec, q, len(k), sink):
+        from ..kernels.mimo_global import available, combine, normalize, project
 
-        weights = normalize(scores)
-    if weights is None:
-        scores.mul_(dim**-0.5)
-        if mask is not None:
-            scores.masked_fill_(mask, -math.inf)
-        if sink is not None:
-            scores = torch.cat((scores, sink[:, None, None].expand(-1, len(q), 1)), dim=-1)
-        weights = F.softmax(scores, dim=-1, dtype=torch.float32)[..., : len(kv)].to(q.dtype)
+        if available(q.device):
+            weights = normalize(project(q, k))
+            if weights is not None:
+                return combine(weights, v)
+    scores = torch.einsum("thrd,khd->hrtk", q, k.view(-1, groups, dim)).flatten(0, 1)
+    scores.mul_(dim**-0.5)
+    if mask is not None:
+        scores.masked_fill_(mask, -math.inf)
+    if sink is not None:
+        scores = torch.cat((scores, sink[:, None, None].expand(-1, len(q), 1)), dim=-1)
+    weights = F.softmax(scores, dim=-1, dtype=torch.float32)[..., : len(kv)].to(q.dtype)
     values = v.view(-1, groups, spec.value_dim)
     return torch.einsum("hrtk,khd->thrd", weights.unflatten(0, (groups, -1)), values).reshape(len(q), -1)
 

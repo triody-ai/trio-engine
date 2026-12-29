@@ -31,9 +31,9 @@ template<bool add> __device__ float reduce(float a) {
 }
 
 union Four { unsigned long long bits; B x[4]; };
-extern "C" __global__ __launch_bounds__(1024) void normalize(B *base, int k, int q) {
+extern "C" __global__ __launch_bounds__(1024) void normalize(B *base, int k, int q, int pitch) {
     // Assign columns like ATen ilpReduce on FP32 storage, including the short first vector.
-    long long row = (long long)blockIdx.x * k;
+    long long row = (long long)blockIdx.x * pitch;
     int offset = row & 3, t = threadIdx.x;
     B *p = base + row - offset;
     int limit = k + offset, visible = limit - q + 1 + blockIdx.x % q;
@@ -50,15 +50,26 @@ extern "C" __global__ __launch_bounds__(1024) void normalize(B *base, int k, int
     for (int i = end+t; i < visible; i += 1024) m = fmaxf(m, widen(p[i]));
     m = scaled(narrow(reduce<false>(m)));
 
+    // Max and write use a physically aligned load. Only FP32 addition order
+    // must account for the alignment the unpadded row would have had.
+    const int shift = (blockIdx.x * k) & 3;
+    const int start = shift ? 1024 : 0;
+    const int stop = k + shift - (k + shift - start) % 4096;
+    const int bound = k + shift - q + 1 + blockIdx.x % q;
+    B *src = base + row - shift;
     float sum = 0;
-    if (offset && t >= offset) sum = expf(scaled(p[t]) - m);
-    for (int i = begin + 4*t; i < end; i += 4096) {
+    if (shift && t >= shift) sum = expf(scaled(src[t]) - m);
+    for (int i = start + 4*t; i < stop; i += 4096) {
         Four v;
         v.bits = *(unsigned long long*)(p+i);
+        if (shift != offset) {
+            unsigned long long prev = *(unsigned long long*)(p+i-4);
+            v.bits = (prev >> (64-16*shift)) | (v.bits << (16*shift));
+        }
         #pragma unroll
-        for (int j = 0; j < 4; ++j) if (i+j < visible) sum += expf(scaled(v.x[j]) - m);
+        for (int j = 0; j < 4; ++j) if (i+j < bound) sum += expf(scaled(v.x[j]) - m);
     }
-    for (int i = end+t; i < visible; i += 1024) sum += expf(scaled(p[i]) - m);
+    for (int i = stop+t; i < bound; i += 1024) sum += expf(scaled(src[i]) - m);
     sum = reduce<true>(sum);
 
     if (offset && t >= offset) p[t] = narrow(expf(scaled(p[t]) - m) / sum);
@@ -104,9 +115,18 @@ def _compile(device):
         return None
 
 
+def available(device):
+    # Check before allocating a dense score matrix or compiling in a captured stream.
+    with torch.cuda.device(device):
+        return not torch.cuda.is_current_stream_capturing() and _compile(device) is not None
+
+
 def normalize(scores):
     """Replace a BF16 score tensor in place. Return None if NVRTC is unavailable."""
     h, q, k = scores.shape
+    pitch = scores.stride(1)
+    assert scores.stride(2) == 1 and scores.stride(0) == q * pitch and pitch >= k
+    assert pitch == k or pitch % 8 == 0
     if scores.data_ptr() % 8:
         return None
     with torch.cuda.device(scores.device):
@@ -115,5 +135,25 @@ def normalize(scores):
         kernel = _compile(scores.device)
         if kernel is None:
             return None
-        kernel(grid=(h * q, 1, 1), block=(1024, 1, 1), args=[scores, k, q])
+        kernel(grid=(h * q, 1, 1), block=(1024, 1, 1), args=[scores, k, q, pitch])
     return scores
+
+
+def project(q, k):
+    """Align QK writes. Preserve the unpadded BF16 contraction order on B300."""
+    width = len(k)
+    if len(q) in (160, 512) and width >= 32_000 and width % 8:
+        k = torch.nn.functional.pad(k, (0, 0, 0, -width % 8))
+        if width % 2:
+            # Pair each group of eight with zeros. Direct alignment changes
+            # accumulation from eight products to sixteen on odd strides.
+            q = torch.nn.functional.pad(q.unflatten(-1, (24, 8)), (0, 8)).flatten(-2)
+            k = torch.nn.functional.pad(k.view(-1, 4, 24, 8), (0, 8)).flatten(-2)
+    return torch.einsum("thrd,khd->hrtk", q, k.view(-1, 4, q.shape[-1])).flatten(0, 1)[..., :width]
+
+
+def combine(weights, v):
+    """Reorder the small attention output instead of copying a full matrix of probabilities."""
+    scores = weights.unflatten(0, (4, 16))
+    out = torch.einsum("hrtk,khd->hrtd", scores, v.view(-1, 4, 128))
+    return out.permute(2, 0, 1, 3).reshape(weights.shape[1], -1)

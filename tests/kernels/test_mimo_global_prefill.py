@@ -34,15 +34,29 @@ def test_causal_dispatch(q, n, expected, monkeypatch):
     monkeypatch.delenv("TRIO_REFERENCE_KERNELS", raising=False)
     monkeypatch.setattr(torch, "__version__", "2.14.0+cu130")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 3))
-    raw = torch.empty((64, q, n), device="meta", dtype=torch.bfloat16)
-    scores = FakeTensor(FakeTensorMode(), raw, torch.device("cuda:0"))
-    assert mimo._use_global_prefill(spec(), scores, None) == expected
+    raw = torch.empty((q, 64, 192), device="meta", dtype=torch.bfloat16)
+    x = FakeTensor(FakeTensorMode(), raw, torch.device("cuda:0"))
+    assert mimo._use_global_prefill(spec(), x, n, None) == expected
     monkeypatch.setenv("TRIO_REFERENCE_KERNELS", "1")
-    assert not mimo._use_global_prefill(spec(), scores, None)
+    assert not mimo._use_global_prefill(spec(), x, n, None)
 
 
 @pytest.mark.skipif(not B300, reason="requires B300")
-@pytest.mark.parametrize("q,n", [(128, 16384), (129, 32767), (160, 32489), (512, 32329)])
+@pytest.mark.parametrize(
+    "q,n",
+    [
+        (128, 16384),
+        (129, 32767),
+        (160, 32489),
+        (512, 32329),
+        (160, 32771),
+        (512, 32773),
+        (160, 32775),
+        (512, 32770),
+        (160, 32772),
+        (160, 65534),
+    ],
+)
 def test_causal_prefill_matches_bf16(q, n, monkeypatch):
     random = torch.Generator(device="cuda").manual_seed(91)
     x = torch.randn((q, 64, 192), device="cuda", dtype=torch.bfloat16, generator=random)
@@ -51,16 +65,25 @@ def test_causal_prefill_matches_bf16(q, n, monkeypatch):
     monkeypatch.setenv("TRIO_REFERENCE_KERNELS", "1")
     ref = mimo._attend(x, kv, spec(), mask, None)
     monkeypatch.delenv("TRIO_REFERENCE_KERNELS")
-    scores = torch.empty((64, q, n), device="cuda", dtype=x.dtype)
-    assert mimo._use_global_prefill(spec(), scores, None)
-    assert not mimo._use_global_prefill(spec(128), scores, None)
-    assert not mimo._use_global_prefill(spec(), scores, torch.tensor(0))
+    assert mimo._use_global_prefill(spec(), x, n, None)
+    assert not mimo._use_global_prefill(spec(128), x, n, None)
+    assert not mimo._use_global_prefill(spec(), x, n, torch.tensor(0))
     from trio_engine.kernels import mimo_global
 
-    with torch.cuda.device(scores.device):
-        assert mimo_global._compile(scores.device) is not None
+    with torch.cuda.device(x.device):
+        assert mimo_global._compile(x.device) is not None
     actual = mimo._attend(x, kv, spec(), mask, None)
     assert torch.equal(ref.view(torch.uint8), actual.view(torch.uint8))
+    if q in (160, 512):
+        # Adversarial cancellation exposes changes in BF16 contraction order.
+        x[..., 0] = x[..., 127] = 256.0
+        kv[:, :768:192] = 256.0
+        kv[:, 127:768:192] = -256.0
+        key = kv[:, :768]
+        expected = torch.einsum("thrd,khd->hrtk", x.view(q, 4, 16, 192), key.view(-1, 4, 192))
+        scores = mimo_global.project(x.view(q, 4, 16, 192), key)
+        assert scores.stride(1) == (n + 7) // 8 * 8
+        assert torch.equal(expected.flatten(0, 1).view(torch.int16), scores.view(torch.int16))
 
 
 def test_reference_fallback_when_nvrtc_is_missing(monkeypatch):
@@ -71,7 +94,8 @@ def test_reference_fallback_when_nvrtc_is_missing(monkeypatch):
     mask = torch.arange(len(kv))[None, :] > torch.arange(len(kv) - len(x), len(kv))[:, None]
     ref = mimo._attend(x, kv, spec(), mask, None)
     monkeypatch.setattr(mimo, "_use_global_prefill", lambda *_: True)
-    monkeypatch.setattr(mimo_global, "normalize", lambda _: None)
+    monkeypatch.setattr(mimo_global, "available", lambda _: False)
+    monkeypatch.setattr(mimo_global, "project", lambda *_: pytest.fail("allocated scores twice"))
     assert torch.equal(ref, mimo._attend(x, kv, spec(), mask, None))
 
 
