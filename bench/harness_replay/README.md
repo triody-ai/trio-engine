@@ -131,3 +131,17 @@ bash bench/harness_replay/capture.sh "${TACO_DIR:?Set TACO_DIR}" "$TACO_TRACE" c
 python -m pytest -q bench/harness_replay/test_grounding.py -k 'not native'
 TRIO_MIMO="${CHECKPOINT:?Set CHECKPOINT}" python -m pytest -q bench/harness_replay/test_grounding.py
 ```
+
+## Measure active decode separately
+
+For [#82](https://github.com/triody-ai/trio-engine/issues/82), time each
+complete move and click from request submission through stop. Report time
+to the first token separately. Count only the remaining model steps when
+dividing the time from first token to stop by the number of decode steps.
+For an eleven-token answer including stop, the first sample comes from
+prefill and ten steps remain.
+
+Compare the same independently scored screens and context lengths on one
+warm native worker. Record actual graph coverage, token counts, stop reason
+and pixel hits for both sides. Keep profiler traces separate from timing
+samples. Report initialization cost outside warm request latency.
