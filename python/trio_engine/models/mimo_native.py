@@ -98,13 +98,25 @@ def _rows(batch, lengths, offsets, ppc, tpp, window, compact=False):
             yield slice(lo, hi), address, mask
 
 
-def _use_global_prefill(spec, q, width, sink):
+def _online_prefill():
+    return os.getenv("TRIO_MIMO_ONLINE_PREFILL") in ("1", "fold4", "fold4-b3")
+
+
+def _read_prefill(layer, address):
+    # The single-token reader handles arbitrary page tables and arena padding.
+    # Use it for a whole preview too, instead of three-index advanced indexing.
+    from ..kernels.mimo_decode import gather
+
+    return gather(layer, address)
+
+
+def _use_global_prefill(spec, q, width, sink, *, limit=512):
     # _rows supplies a causal suffix for every non-windowed sequence.
     return (
         not spec.window
         and sink is None
         and (spec.heads, spec.groups, spec.dim, spec.value_dim) == (64, 4, 192, 128)
-        and 128 <= len(q) <= 512
+        and 128 <= len(q) <= limit
         and 16_384 <= width <= 524_288
         and q.dtype == torch.bfloat16
         and q.is_cuda
@@ -131,6 +143,34 @@ def _global_pv(n):
 
 def _attend(q, kv, spec, mask, sink, *, bounded=False):
     """Broadcast each KV head over its own query group. The sink is a logit with value zero."""
+    if (
+        bounded
+        and not spec.window
+        and 512 < len(q) <= 1024
+        and mask is not None
+        and mask.shape == (len(q), len(kv))
+        and len(kv) >= len(q)
+    ):
+        if (
+            _online_prefill()
+            and _use_global_prefill(spec, q, len(kv), sink, limit=1024)
+            and q.stride() == (13568, 192, 1)
+            and kv.is_contiguous()
+            and not torch.are_deterministic_algorithms_enabled()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Explicit opt-in. The online denominator and reduced BF16 rounding
+            # differ from the dense path even with unchanged causal visibility.
+            from ..kernels.mimo_online import online
+
+            return online(q, kv)
+        # An entire preview shares one set of projections and one KV gather.
+        # Tile just the scores. Trimming the first KV suffix keeps the same
+        # causal origin and BF16 contraction shapes as two scheduler steps.
+        cut = len(kv) - len(q) + 512
+        first = _attend(q[:512], kv[:cut], spec, mask[:512, :cut], sink, bounded=True)
+        tail = _attend(q[512:], kv, spec, mask[512:], sink, bounded=True)
+        return torch.cat((first, tail))
     groups, dim = spec.groups, spec.dim
     k, v = kv.split((groups * dim, groups * spec.value_dim), dim=-1)
     q = q.view(len(q), groups, spec.heads // groups, dim)
@@ -254,7 +294,12 @@ def _table(device):
     return torch.stack((values[byte & 15], values[byte >> 4]), dim=1)
 
 
-def _swiglu(x, weights, name, table):
+def _paired_linear(x, weight):
+    # Preserve both cuBLAS algorithms while sharing the 48-layer traversal.
+    return torch.cat([F.linear(part, weight) for part in x.split(512)])
+
+
+def _swiglu(x, weights, name, table, linear=F.linear):
     def project(hidden, proj):
         key = name + proj + "_proj.weight"
         w = weights[key]
@@ -263,7 +308,7 @@ def _swiglu(x, weights, name, table):
             blocks = table[w.long()].view(*scales.shape, 32)
             factors = torch.exp2(scales.float() - 127)
             w = (blocks * factors[..., None]).flatten(1).to(x.dtype)
-        return F.linear(hidden, w)
+        return linear(hidden, w)
 
     return project(F.silu(project(x, "gate")) * project(x, "up"), "down")
 
@@ -333,7 +378,7 @@ def _decode_layers(c, device, dtype, weights, *, views=None):
     return {i: (decode, matrices) for i, matrices in views.items()}
 
 
-def _prefill_layers(c, device, dtype, weights, *, views=None):
+def _prefill_layers(c, device, dtype, weights, *, views=None, wide=False):
     if views is None:
         views = _projection_views(c, device, dtype, weights)
     if not views:
@@ -346,20 +391,23 @@ def _prefill_layers(c, device, dtype, weights, *, views=None):
         from ..kernels import mimo_grouped
     except ImportError:
         mimo_grouped = None
-    project = mimo_grouped.direct if mimo_grouped and mimo_grouped.supported(device) else prefill
+    project = mimo_grouped.direct if mimo_grouped and mimo_grouped.supported(device, wide=wide) else prefill
     layers = {}
     for i, matrices in views.items():
         aligned = all(w.data_ptr() % 16 == 0 and w.stride(0) % 16 == 0 for w, _ in matrices)
         same_scale_stride = matrices[0][1].stride(0) == matrices[1][1].stride(0)
         layers[i] = (project if aligned and same_scale_stride else prefill, matrices)
+    if mimo_grouped and any(fn is mimo_grouped.direct for fn, _ in layers.values()):
+        mimo_grouped.warm_routes(device, wide=wide)
     return layers
 
 
-def _mlp(x, weights, name, c, table, decoder=None, *, prefill=None):
+def _mlp(x, weights, name, c, table, decoder=None, *, prefill=None, paired=False):
+    linear = _paired_linear if paired else F.linear
     if name + "gate.weight" not in weights:
-        return _swiglu(x, weights, name, table)
+        return _swiglu(x, weights, name, table, linear)
     top = c["num_experts_per_tok"]
-    scores = F.linear(x.float(), weights[name + "gate.weight"]).sigmoid()
+    scores = linear(x.float(), weights[name + "gate.weight"]).sigmoid()
     # The correction bias affects membership only.
     ids = (scores + weights[name + "gate.e_score_correction_bias"]).topk(top, sorted=False).indices
     if (
@@ -386,8 +434,10 @@ def _mlp(x, weights, name, c, table, decoder=None, *, prefill=None):
     if decoder is not None and len(x) == 1:
         decode, matrices = decoder
         return decode(x, ids, mix, matrices)
-    if prefill is not None and 2 <= len(x) <= 512:
+    if prefill is not None and 2 <= len(x) <= 1024:
         project, matrices = prefill
+        if paired:
+            return project(x, ids, mix, matrices, paired=True)
         return project(x, ids, mix, matrices)
     # Project all rows of each active expert together, without one-hot masks.
     counts = torch.bincount(ids.flatten(), minlength=scores.shape[1]).tolist()
@@ -541,6 +591,7 @@ class MiMo(Stepper):
         self.cfg = Config(c["max_position_embeddings"], (c["eos_token_id"],))
         self.dtype = dtype
         self.prefillers = {}
+        self.paired_prefill = False
         self.decoders = {}
         self.expert_graphs = {}
         self.windows = None
@@ -565,18 +616,44 @@ class MiMo(Stepper):
             restores_prefix=compact_kv,
         )
 
+    def warm_execution_thread(self):
+        """Populate thread-local plans when a live worker steps outside the bind thread."""
+        from ..kernels.mimo_online import warm_folded
+
+        warm_folded(self.device)
+
     def bind(self, b: Binding):
         if self.manifest.kv_page_bytes > b.arena.chunk_bytes:
             raise ValueError("MiMo KV page exceeds one arena chunk, reduce tokens_per_page")
         # A rebind can disable capture or change the arena backing the weights.
         self.windows = None
+        self.paired_prefill = False
         self.device = b.device
         self.weights = _load(self.path, b.arena, self.c, self.specs, self.dtype)
         self.table = _table(b.device)
         views = _projection_views(self.c, b.device, self.dtype, self.weights)
         self.decoders = _decode_layers(self.c, b.device, self.dtype, self.weights, views=views)
         self.expert_graphs = {} if self.eager else _capture_experts(self.decoders, self.weights, self.c, self.table)
-        self.prefillers = _prefill_layers(self.c, b.device, self.dtype, self.weights, views=views)
+        self.prefillers = _prefill_layers(
+            self.c, b.device, self.dtype, self.weights, views=views, wide=self.manifest.max_num_batched_tokens > 512
+        )
+        if self.manifest.max_num_batched_tokens > 512 and self.compact_kv and self.prefillers:
+            try:
+                from ..kernels import mimo_grouped
+            except ImportError:
+                pass
+            else:
+                self.paired_prefill = all(fn is mimo_grouped.direct for fn, _ in self.prefillers.values())
+                online = _online_prefill()
+                if self.paired_prefill and self.manifest.max_num_batched_tokens == 1024:
+                    # One real layer compiles the projection shared by all 47
+                    # layers. Only warm the wide mode selected at bind.
+                    _, matrices = next(iter(self.prefillers.values()))
+                    mimo_grouped.warm_direct(b.device, matrices, paired=not online)
+                if self.paired_prefill and online:
+                    from ..kernels.mimo_online import warm
+
+                    warm(b.device)
         self.rope = select("rope", b.device)
         self.norm = select("rms_norm", b.device)
         pages = b.arena.pages(b.kv_class, (self.tpp, self.width), self.dtype)
@@ -651,8 +728,9 @@ class MiMo(Stepper):
         local, full = iter(windows), iter(self.layers)
         return [next(local if s.window else full) for s in self.specs]
 
-    def _attention(self, x, slots, layer, spec, name, rows, angles):
-        qkv = F.linear(x, self.weights[name + "qkv_proj.weight"])
+    def _attention(self, x, slots, layer, spec, name, rows, angles, *, paired=False):
+        linear = _paired_linear if paired else F.linear
+        qkv = linear(x, self.weights[name + "qkv_proj.weight"])
         q, k, v = qkv.split((spec.heads * spec.dim, spec.groups * spec.dim, spec.groups * spec.value_dim), dim=-1)
         q, k = (t.view(len(x), -1, spec.dim) for t in (q, k))
         d = spec.rotary
@@ -664,6 +742,24 @@ class MiMo(Stepper):
         current = qkv[:, -spec.kv :]
         sink = self.weights.get(name + "attention_sink_bias")
         if self.compact_kv and spec.window:
+            if (
+                self.paired_prefill
+                and _online_prefill()
+                and 512 < len(q) <= 1024
+                and len(layer) == 1
+                and len(rows[0][1][1]) == 127
+                and (spec.window, spec.heads, spec.groups, spec.dim, spec.value_dim) == (128, 64, 8, 192, 128)
+                and sink is not None
+                and sink.is_contiguous()
+                and sink.shape == (64,)
+                and q.stride() == (14848, 192, 1)
+                and sink.dtype == q.dtype == torch.bfloat16
+                and not torch.are_deterministic_algorithms_enabled()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                from ..kernels.mimo_online import sliding
+
+                return linear(sliding(q, current, layer[0], rows, sink), self.weights[name + "o_proj.weight"])
             result = []
             for span, (i, prior, write), mask in rows:
                 # Read the previous tail before writing a tile of up to one
@@ -705,22 +801,27 @@ class MiMo(Stepper):
                 else:
                     result = [_attend(q, gather(layer, address), spec, None, sink)]
             else:
-                result = [
-                    _attend(q[span], layer[address], spec, mask, sink, bounded=self.compact_kv)
-                    for span, address, mask in rows
-                ]
-        return F.linear(torch.cat(result), self.weights[name + "o_proj.weight"])
+                result = []
+                for span, address, mask in rows:
+                    if self.decoders and self.compact_kv and 512 < len(q) <= 1024 and spec.kv == 1280:
+                        kv = _read_prefill(layer, address)
+                    else:
+                        kv = layer[address]
+                    result.append(_attend(q[span], kv, spec, mask, sink, bounded=self.compact_kv))
+        return linear(torch.cat(result), self.weights[name + "o_proj.weight"])
 
-    def _block(self, x, i, layer, slots, rows, angles, graph):
+    def _block(self, x, i, layer, slots, rows, angles, graph, *, paired=False):
         name = f"model.layers.{i}."
         w, eps = self.weights, self.c["layernorm_epsilon"]
         h = self.norm(x, w[name + "input_layernorm.weight"], eps)
-        x = x + self._attention(h, slots, layer, self.specs[i], name + "self_attn.", rows, angles)
+        x = x + self._attention(h, slots, layer, self.specs[i], name + "self_attn.", rows, angles, paired=paired)
         h = self.norm(x, w[name + "post_attention_layernorm.weight"], eps)
         if graph is not None:
             graph.inputs[0].copy_(h)
             return x + graph()
-        return x + _mlp(h, w, name + "mlp.", self.c, self.table, self.decoders.get(i), prefill=self.prefillers.get(i))
+        return x + _mlp(
+            h, w, name + "mlp.", self.c, self.table, self.decoders.get(i), prefill=self.prefillers.get(i), paired=paired
+        )
 
     @torch.inference_mode()
     def forward(self, batch: ArBatch, feeds=(), *, steps=()):
@@ -740,13 +841,16 @@ class MiMo(Stepper):
             s: list(_rows(batch, lengths, offsets, self.ppc, self.tpp, s.window, self.compact_kv))
             for s in set(self.specs)
         }
-        if self.decoders and len(x) == 1:
+        if self.decoders and (len(x) == 1 or (self.compact_kv and 512 < len(x) <= 1024)):
             # _rows bounds the inner two indices with modulo. Validate the
             # chunk IDs once before handing the shared addresses to Triton.
             for spec, spans in rows.items():
                 if not spec.window and spec.kv == 1280:
-                    chunk = spans[0][1][0]
-                    torch._assert_async(((chunk >= 0) & (chunk < len(self.layers[0]))).all())
+                    for _, address, _ in spans:
+                        chunk = address[0]
+                        torch._assert_async(((chunk >= 0) & (chunk < len(self.layers[0]))).all())
+        # A one-row tail would have used the separate decode kernels.
+        paired = self.paired_prefill and len(lengths) == 1 and 514 <= len(x) <= 1024 and not _online_prefill()
         angles = {s: s.angles(batch.positions) for s in rows}
         eps = self.c["layernorm_epsilon"]
         if (
@@ -761,7 +865,7 @@ class MiMo(Stepper):
             layers = self._session_layers(steps) if self.compact_kv else self.layers
             for i, (spec, layer) in enumerate(zip(self.specs, layers, strict=True)):
                 graph = self.expert_graphs.get(i) if len(x) == 1 else None
-                x = self._block(x, i, layer, slots, rows[spec], angles[spec], graph)
+                x = self._block(x, i, layer, slots, rows[spec], angles[spec], graph, paired=paired)
         if not batch.sampling.rows:
             return None
         h = self.norm(x[batch.logits_idx], w["model.norm.weight"], eps)

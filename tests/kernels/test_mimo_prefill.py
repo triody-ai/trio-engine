@@ -46,12 +46,12 @@ def test_prefill_dispatch():
         return x
 
     table = mimo._table("cpu")
-    for n in (1, 2, 160, 512, 513):
+    for n in (1, 2, 160, 512, 513, 747, 748, 1024, 1025):
         params = torch.randn(n, 64), w, NAME, c, table
         y = mimo._mlp(*params, prefill=(check, None))
-        if n in (1, 513):
+        if n in (1, 1025):
             assert torch.equal(y, mimo._mlp(*params))
-    assert seen == [2, 160, 512]
+    assert seen == [2, 160, 512, 513, 747, 748, 1024]
 
 
 @pytest.mark.skipif(not B300, reason="SM103")
@@ -79,12 +79,21 @@ def test_prefill_exact(monkeypatch):
     from trio_engine.kernels import mimo_grouped, mimo_prefill
 
     before = torch.cuda.get_rng_state(dev)
-    fast = mimo._prefill_layers(c, dev, torch.bfloat16, w)[0]
+    warmed = []
+    original = mimo_grouped.warm_routes
+
+    def warm(device, *, wide):
+        warmed.append((device, wide))
+        original(device, wide=wide)
+
+    monkeypatch.setattr(mimo_grouped, "warm_routes", warm)
+    fast = mimo._prefill_layers(c, dev, torch.bfloat16, w, wide=True)[0]
     assert torch.equal(before, torch.cuda.get_rng_state(dev))
     monkeypatch.setattr(mimo_grouped, "_native_unpack", lambda: False)
     fallback = mimo._prefill_layers(c, dev, torch.bfloat16, w)[0]
     assert fallback[0] is mimo_prefill.prefill
-    for n in (1, 2, 3, 32, 53, 127, 160, 512, 17, 160):
+    assert warmed == ([(dev, True)] if fast[0] is mimo_grouped.direct else [])
+    for n in (1, 2, 3, 32, 53, 127, 160, 512, 213, 235, 236, 513, 747, 748, 17, 160, 1024):
         if n == 17:
             # Force the final experts to span offsets beyond 2 GiB.
             bias[-8:] = 10
@@ -150,3 +159,71 @@ def test_gate_scale_tiles_preserve_bytes_and_skip_unused_experts():
     expected = scales.reshape(2, 3, 2048, 32, 4).transpose(2, 3)
     assert torch.equal(out[:, (0, 2)], expected[:, (0, 2)])
     assert (out[:, 1] == 99).all()
+
+
+@pytest.mark.parametrize("n", [514, 747, 748, 1024])
+def test_wide_linear_keeps_both_projection_shapes(n):
+    x, w = torch.randn(n, 64), torch.randn(23, 64)
+    expected = torch.cat([torch.nn.functional.linear(panel, w) for panel in (x[:512], x[512:])])
+    assert torch.equal(mimo._paired_linear(x, w), expected)
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@torch.inference_mode()
+def test_wide_grouped_preserves_old_reductions():
+    from trio_engine.kernels import mimo_grouped
+
+    dev = torch.device("cuda")
+    if not mimo_grouped.supported(dev, wide=True):
+        pytest.skip("unrecognized cuBLAS reduction")
+    torch.manual_seed(32)
+    views = mimo._expert_views(bank(256, 4096, 2048, dev), NAME, 256, 4096, 2048)
+    before = torch.cuda.get_rng_state(dev)
+    for paired in (False, True):
+        mimo_grouped.warm_direct(dev, views, paired=paired)
+    assert torch.equal(before, torch.cuda.get_rng_state(dev))
+    for q in (514, 747, 748, 1024):
+        x = torch.randn((q, 4096), device=dev, dtype=torch.bfloat16)
+        ids = torch.randn(q, 256, device=dev).topk(8, sorted=False).indices
+        mix = torch.rand(q, 8, device=dev)
+        y = mimo_grouped.direct(x, ids, mix, views, paired=True)
+        chunks = zip(x.split(512), ids.split(512), mix.split(512))
+        ref = torch.cat([mimo_grouped.direct(*args, views) for args in chunks])
+        assert torch.equal(y.view(torch.uint8), ref.view(torch.uint8))
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@torch.inference_mode()
+def test_grouped_wide_tiles_match_original_groups(monkeypatch):
+    from trio_engine.kernels import mimo_grouped
+
+    if not mimo_grouped.supported(torch.device("cuda"), wide=True):
+        pytest.skip("unrecognized cuBLAS reduction")
+    torch.manual_seed(933)
+    views = mimo._expert_views(bank(256, 4096, 2048, "cuda"), NAME, 256, 4096, 2048)
+    project = mimo_grouped._project_wide
+    flags = []
+
+    class Unmerged:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                flags.append(kwargs.pop("MERGE"))
+                return project[grid](*args, **kwargs, MERGE=False)
+
+            return launch
+
+    for q in (512, 513, 514, 747, 748, 1024):
+        x = torch.randn((q, 4096), device="cuda", dtype=torch.bfloat16)
+        mix = torch.rand(q, 8, device="cuda")
+        # Maximum legal run and nonuniform remainders on high-offset experts.
+        rows = torch.arange(q, device="cuda")[:, None]
+        cols = torch.arange(8, device="cuda")[None, :]
+        counts = torch.where(cols == 0, q, cols * 33)
+        ids = cols + torch.where(rows < counts, 248, 0)
+        actual = mimo_grouped.direct(x, ids, mix, views)
+        flags.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(mimo_grouped, "_project_wide", Unmerged())
+            expected = mimo_grouped._direct_wide(x, ids, mix, views, paired=False)
+        assert flags == [q >= 514, False, q >= 514]
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))

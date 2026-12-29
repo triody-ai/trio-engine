@@ -46,7 +46,7 @@ engine speedup.
 ## Measure inference
 
 Install the [native MiMo service](../../docs/cookbook/mimo-flash.md) dependencies.
-The replay uses the same encoder, native executor and 512-token batches.
+The replay uses the same encoder, native executor and a default budget of 512 positions per step.
 One opaque session identity is valid for one replay. Each cut submits its
 entire recorded prompt. A mismatch with the previous prompt and generated
 IDs rebuilds the stream. This measures potential retained-session reuse.
@@ -84,6 +84,80 @@ adaptive rescheduling during inference.
 The scripted timings, tone and desktop are controlled test inputs. Calibration
 on held-out real sessions and multi-client loads remain open in
 [#79](https://github.com/triody-ai/trio-engine/issues/79).
+
+### Compare single-frame prefill
+
+Use the same capture and checkpoint in separate fresh processes. The baseline
+above defaults to 512. Set the scheduler budget to 1024 to process a 747-position
+preview, or 748 positions with a pending sample, in one language-model step.
+The budget limits work per step. The model receives only the actual positions.
+
+```sh
+TRIO_MIMO_ONLINE_PREFILL=0 python bench/harness_replay/replay.py "$TACO_TRACE" \
+    --native "$CHECKPOINT" --context 32768 --max-num-batched-tokens 1024
+TRIO_MIMO_ONLINE_PREFILL=1 python bench/harness_replay/replay.py "$TACO_TRACE" \
+    --native "$CHECKPOINT" --context 32768 --max-num-batched-tokens 1024
+```
+
+With packed experts on a supported B300, a single 514–1024 position preview
+can share expert reads while retaining the projection reductions of two
+512-capped steps. A one-position tail has a separate decode path, so this
+equivalence check excludes it. The dense path bounds only the global score
+slabs, gathering the KV once.
+
+The second invocation opts into experimental online attention with different
+BF16 rounding. Verify actions, silence and output quality before using it.
+`online_prefill_requested` reports intent only. The sliding kernel requires
+a full prefix window, and the global kernel requires at least 16384 visible
+KV positions. A shorter capture can exercise only part of this path. An
+increased context cap alone leaves the recorded prompt lengths unchanged.
+
+The experimental `TRIO_MIMO_ONLINE_PREFILL=fold4` option also enables
+online attention. On the checked B300 stack with cuDNN 9.24.0 it folds
+four adjacent query heads into the time dimension for complete 65536-row
+history blocks, only where every query can see the entire block. It
+requires 513–1024 new positions and more than 65536 preceding positions.
+The final partial block and the new causal positions use separate plans.
+This changes rounding again. Shorter histories use the original online
+path when eligible. `fold4_requested` records the requested setting even
+if the trace never reaches that length.
+
+Set `TRIO_MIMO_ONLINE_PREFILL=fold4-b3` to batch groups of three full
+history blocks in one cuDNN call. This experimental mode uses the same
+block boundaries and merge order as `fold4`. It activates only for
+513–768 queries with at least 196609 earlier positions. Remaining full
+blocks run individually. This groups blocks from one sequence and
+does not enable concurrent sessions. The extra 768-row plan is warmed
+both during bind and on the Live executor thread, adding startup time
+and a temporary buffer of about 480 MiB for the warmup KV. A first
+call on another thread may still compile. `fold4_b3_requested` records
+the selection independently of whether a frame was eligible. Only
+synthetic inputs have been compared with this mode on B300.
+
+For a repeatable five-tier **synthetic** comparison, use the same installation
+and a directory containing the model's `config.json`. This uses one B300 with
+the native 48-layer model, generated packed weights and synthetic KV in the
+existing page allocator. Keep the repository's absolute path in `PYTHONPATH`.
+
+```sh
+repo=$PWD
+(cd "$CHECKPOINT" && PYTHONPATH="$repo/python" PYTORCH_ALLOC_CONF=expandable_segments:True \
+    python "$repo/scripts/mimo_preview_bench.py" --seed 831 --frames 0 1 --repeats 5)
+```
+
+Append `--fold4` or `--fold4-b3` to select a history mode for D. The
+instrumented pass verifies nine `folded` calls on eligible frames and
+the count of dense cuDNN history calls. At 512K the latter drops from
+63 to 27 for a 748-row preview with seven complete history blocks.
+The `online` span already includes both measurements. The benchmark
+includes plan warmup in `bind_s`.
+
+The outer arrays in `hot` are A (512 plus tail), B (one paired step) and D
+(experimental online). The benchmark restores all modified global slots and
+local KV rings before each run. It checks B's full logits and KV against A,
+and reports D's drift and top token separately. Timings cover only the
+language-model step through the first sample. The independent `profile` records
+include nested CUDA spans, so adding child and parent spans double counts work.
 
 ## Compare natural first-sample silence
 
