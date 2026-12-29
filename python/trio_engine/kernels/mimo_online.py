@@ -1,5 +1,7 @@
 """SM103 MiMo grouped-query online prefill. This changes BF16 rounding."""
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -72,12 +74,24 @@ def _merge(Part, Stats, Out, S: tl.constexpr, P: tl.constexpr):
     tl.store(Out + h[:, None] * 128 + d[None, :], result)
 
 
+def _fold_enabled():
+    return (
+        os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "fold4"
+        and torch.backends.cudnn.enabled
+        and torch.backends.cudnn.version() == 92400
+    )
+
+
 def online(q, kv):
     n, k = len(q), len(kv)
     assert 128 <= n <= 1024 and 16384 <= k <= 524288
     assert q.shape == (n, 64, 192) and q.stride() == (13568, 192, 1)
     assert kv.shape == (k, 1280) and kv.stride() == (1280, 1)
     assert q.dtype == kv.dtype == torch.bfloat16
+    if n > 512 and k - n > 65536 and _fold_enabled():
+        from .mimo_folded import folded
+
+        return folded(q, kv)
     splits = 5
     p = q.new_empty((n, 64, splits, 128), dtype=torch.float32)
     t = q.new_empty((n, 64, splits, 2), dtype=torch.float32)
@@ -140,8 +154,15 @@ def sliding(q, current, ring, rows, sink):
 
 
 def warm(device):
-    # One specialization per kernel. No model state or random generator.
+    # No model state or random generator.
     x = torch.zeros((128, 13568), device=device, dtype=torch.bfloat16)
     online(x[:, :12288].view(128, 64, 192), x.new_zeros((16384, 1280)))
     slab = x.new_zeros((128, 14848))
     _swa[(128,)](slab, x.new_zeros((255, 2560)), x.new_zeros((64,)), x.new_empty((128, 8192)), 128, 64, num_warps=8)
+
+    if _fold_enabled():
+        # cuDNN caches these plans per thread. Use both fixed widths here,
+        # before a real request first crosses the full-prefix threshold.
+        for n in (768, 1024):
+            frame = x.new_zeros((n, 13568))
+            online(frame[:, :12288].view(n, 64, 192), x.new_zeros((65537 + n, 1280)))

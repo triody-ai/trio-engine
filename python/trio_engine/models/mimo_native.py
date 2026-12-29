@@ -98,6 +98,10 @@ def _rows(batch, lengths, offsets, ppc, tpp, window, compact=False):
             yield slice(lo, hi), address, mask
 
 
+def _online_prefill():
+    return os.getenv("TRIO_MIMO_ONLINE_PREFILL") in ("1", "fold4")
+
+
 def _read_prefill(layer, address):
     # The single-token reader handles arbitrary page tables and arena padding.
     # Use it for a whole preview too, instead of three-index advanced indexing.
@@ -133,7 +137,7 @@ def _attend(q, kv, spec, mask, sink, *, bounded=False):
         and len(kv) >= len(q)
     ):
         if (
-            os.environ.get("TRIO_MIMO_ONLINE_PREFILL") == "1"
+            _online_prefill()
             and _use_global_prefill(spec, q, len(kv), sink, limit=1024)
             and q.stride() == (13568, 192, 1)
             and kv.is_contiguous()
@@ -532,7 +536,7 @@ class MiMo(Stepper):
                 pass
             else:
                 self.paired_prefill = all(fn is mimo_grouped.direct for fn, _ in self.prefillers.values())
-                online = os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "1"
+                online = _online_prefill()
                 if self.paired_prefill and self.manifest.max_num_batched_tokens == 1024:
                     # One real layer compiles the projection shared by all 47
                     # layers. Only warm the wide mode selected at bind.
@@ -626,7 +630,7 @@ class MiMo(Stepper):
         if self.compact_kv and spec.window:
             if (
                 self.paired_prefill
-                and os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "1"
+                and _online_prefill()
                 and 512 < len(q) <= 1024
                 and len(layer) == 1
                 and len(rows[0][1][1]) == 127
@@ -715,12 +719,7 @@ class MiMo(Stepper):
                         chunk = address[0]
                         torch._assert_async(((chunk >= 0) & (chunk < len(self.layers[0]))).all())
         # A one-row tail would have used the separate decode kernels.
-        paired = (
-            self.paired_prefill
-            and len(lengths) == 1
-            and 514 <= len(x) <= 1024
-            and os.getenv("TRIO_MIMO_ONLINE_PREFILL") != "1"
-        )
+        paired = self.paired_prefill and len(lengths) == 1 and 514 <= len(x) <= 1024 and not _online_prefill()
         angles = {s: s.angles(batch.positions) for s in rows}
         eps = self.c["layernorm_epsilon"]
         layers = self._session_layers(steps) if self.compact_kv else self.layers

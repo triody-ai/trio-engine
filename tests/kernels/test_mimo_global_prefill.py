@@ -603,3 +603,50 @@ def test_online_ring_snapshot(q):
     torch.testing.assert_close(y, expected, atol=0.005, rtol=0)
     index = torch.arange(start + q - 128, start + q, device=x.device) % 128
     assert torch.equal(ring[index], current[-128:])
+
+
+@pytest.mark.parametrize("value,enabled", [("0", False), ("unknown", False), ("1", True), ("fold4", True)])
+def test_online_mode(monkeypatch, value, enabled):
+    monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", value)
+    assert mimo._online_prefill() is enabled
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q,past", [(513, 65536), (747, 65537), (768, 131072), (769, 131073), (1024, 523264)])
+def test_folded_prefix_and_causal_boundary(monkeypatch, q, past):
+    from trio_engine.kernels import mimo_folded, mimo_online
+
+    if torch.backends.cudnn.version() != 92400:
+        pytest.skip("requires cuDNN 9.24.0")
+    monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", "fold4")
+    original = mimo_folded.folded
+    calls = []
+
+    def observe(query, cache):
+        calls.append(len(cache))
+        return original(query, cache)
+
+    monkeypatch.setattr(mimo_folded, "folded", observe)
+    torch.manual_seed(993)
+    n = q + past
+    query = torch.randn(q, 13568, device="cuda", dtype=torch.bfloat16)[:, :12288].view(q, 64, 192)
+    kv = torch.randn(n, 1280, device="cuda", dtype=torch.bfloat16)
+    y = mimo_online.online(query, kv)
+    assert calls == ([n] if past > 65536 else [])
+    assert y.is_contiguous() and y.shape == (q, 8192) and torch.isfinite(y).all()
+    at = torch.tensor([0, q // 2, q - 1], device=query.device)
+    for group in range(4):
+        heads = slice(group * 16, (group + 1) * 16)
+        x = query[at, heads].float()
+        k = kv[:, group * 192 : (group + 1) * 192].float()
+        v = kv[:, 768 + group * 128 : 896 + group * 128].float()
+        scores = x @ k.T / 192**0.5
+        scores.masked_fill_(torch.arange(n, device=x.device) > past + at[:, None, None], -torch.inf)
+        ref = scores.softmax(-1) @ v
+        actual = y.view(q, 64, 128)[at, heads].float()
+        assert torch.linalg.vector_norm(actual - ref) < 0.01 * torch.linalg.vector_norm(ref)
+    kv[-1, :768].zero_()
+    kv[-1, 768:] = 1024
+    changed = mimo_online.online(query, kv)
+    assert torch.equal(y[:-1].view(torch.uint8), changed[:-1].view(torch.uint8))
+    assert not torch.equal(y[-1], changed[-1])
