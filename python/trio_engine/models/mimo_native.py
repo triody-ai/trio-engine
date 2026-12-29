@@ -117,6 +117,19 @@ def _use_global_prefill(spec, q, width, sink):
 def _attend(q, kv, spec, mask, sink, *, bounded=False):
     """Broadcast each KV head over its own query group. The sink is a logit with value zero."""
     if bounded and not spec.window and mask is not None and 512 < len(q) <= 1024:
+        if (
+            os.environ.get("TRIO_MIMO_ONLINE_PREFILL") == "1"
+            and _use_global_prefill(spec, q[:512], len(kv), sink)
+            and q.stride() == (13568, 192, 1)
+            and kv.is_contiguous()
+            and not torch.are_deterministic_algorithms_enabled()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Explicit opt-in. The online denominator and reduced BF16 rounding
+            # differ from the dense path even with unchanged causal visibility.
+            from ..kernels.mimo_online import online
+
+            return online(q, kv)
         # An entire preview shares one set of projections and one KV gather.
         # Tile just the scores. Trimming the first KV suffix keeps the same
         # causal origin and BF16 contraction shapes as two scheduler steps.

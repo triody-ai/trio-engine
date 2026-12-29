@@ -536,3 +536,44 @@ def test_bounded_preview_tiles_only_scores(q):
     actual = mimo._attend(x, kv, s, mask, None, bounded=True)
     expected = mimo._attend(x, kv, s, mask, None)
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q,n", [(513, 16384), (747, 29612), (748, 30370), (1024, 32767)])
+def test_online_causal_suffix(q, n, monkeypatch):
+    from trio_engine.kernels import mimo_online
+
+    # Four keys mark the previous frame and three positions within this frame.
+    # Unmarked keys contribute to the denominator but have zero values.
+    x = torch.zeros((q, 13568), device="cuda", dtype=torch.bfloat16)[:, :12288].view(q, 64, 192)
+    kv = x.new_zeros((n, 1280))
+    amp = torch.arange(64, device=x.device) % 4 + 1
+    x[..., 0] = amp
+    groups = torch.arange(4, device=x.device) + 1
+    markers = (n - q - 1, n - q, n - q + q // 2, n - 1)
+    strengths = (144.0, 152.0, 176.0, 240.0)
+    for i, (pos, value) in enumerate(zip(markers, strengths)):
+        kv[pos, :768].view(4, 192)[:, 0] = value
+        kv[pos, 768:].view(4, 128)[:, i] = groups
+    count = torch.arange(n - q + 1, n + 1, device=x.device)[:, None, None]
+    visible = count > torch.tensor(markers, device=x.device)
+    other = count - visible.sum(-1, keepdim=True)
+    dots = amp[:, None] * torch.tensor(strengths, device=x.device) / (192**0.5)
+    logits = dots.masked_fill(~visible, -torch.inf)
+    p = torch.cat((logits, other.log().expand(q, 64, 1)), -1).softmax(-1)
+    expected = p[..., :4] * groups.repeat_interleave(16)[None, :, None]
+    mask = torch.arange(n, device=x.device)[None, :] >= count[..., 0]
+    calls = []
+    kernel = mimo_online.online
+
+    def observe(rows, cache):
+        calls.append((len(rows), len(cache)))
+        return kernel(rows, cache)
+
+    monkeypatch.setattr(mimo_online, "online", observe)
+    monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", "1")
+    y = mimo._attend(x, kv, spec(), mask, None, bounded=True).view(q, 64, 128).float()
+    assert calls == [(q, n)]
+    torch.testing.assert_close(y[..., :4], expected, atol=0.003, rtol=0.012)
+    assert not torch.count_nonzero(y[..., 4:])
+    assert not torch.count_nonzero(y[..., :4].masked_select(~visible))
