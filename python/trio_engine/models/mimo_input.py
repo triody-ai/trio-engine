@@ -22,6 +22,7 @@ REVISION = "9ab15d2b55a7c40b0886b26ca22ef3b52f1d9f92"
 IMAGE = "<|vision_start|><|image_pad|><|vision_end|>"
 AUDIO = "<|mimo_audio_start|><|audio_pad|><|mimo_audio_end|>"
 END = "<|im_end|>"
+IM_END_ID = 151645
 ANSWER = "<|im_start|>assistant\n<think></think>"
 RATE = 16_000
 MAX_PCM = RATE * 2 * 30

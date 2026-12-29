@@ -12,13 +12,13 @@ from trio_engine.models.mimo_native import MiMo
 from trio_engine.recipe import START
 
 
-def checkpoint(path, packed=False, *, release_heads=False):
+def checkpoint(path, packed=False, *, release_heads=False, vocab_size=53):
     """A tiny three-layer hybrid with the same tensor names and mixed storage as the release."""
     d, v = (192, 128) if release_heads else (16, 8)
     config = dict(
         model_type="mimo_v2",
         hidden_size=64,
-        vocab_size=53,
+        vocab_size=vocab_size,
         max_position_embeddings=256,
         eos_token_id=52,
         num_hidden_layers=3,
@@ -84,7 +84,7 @@ def checkpoint(path, packed=False, *, release_heads=False):
             expected[name + ".weight"] = torch.cat([torch.cat(group) for group in zip(*rows, strict=True)])
 
     for name in ("model.embed_tokens", "lm_head"):
-        store(name + ".weight", noise(53, 64) / 8)
+        store(name + ".weight", noise(vocab_size, 64) / 8)
     store("model.norm.weight", torch.ones(64))
     for i, local in enumerate(config["hybrid_layer_pattern"]):
         layer = f"model.layers.{i}."

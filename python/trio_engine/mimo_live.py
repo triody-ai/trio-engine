@@ -15,7 +15,7 @@ from tokenizers.decoders import DecodeStream
 
 from . import pipeline, recipe
 from .engine import Engine, chunk_for
-from .models.mimo_input import ANSWER, AUDIO, END, IMAGE, media_limits, projection
+from .models.mimo_input import ANSWER, AUDIO, END, IM_END_ID, IMAGE, media_limits, projection
 from .models.mimo_native import MiMo
 from .stepper import Manifest, Stepper
 
@@ -185,7 +185,7 @@ class NativeExecutor:
         batch,
         device="cuda",
         dtype=torch.bfloat16,
-        eos=(151643, 151645, 151672),
+        eos=(151643, IM_END_ID, 151672),
         capacity=None,
         eager=False,
     ):
@@ -395,7 +395,7 @@ class NativeExecutor:
                 yield ("" if stopped else decode.step(self.tokenizer, token) or ""), 1
                 if metric["finish_reason"]:
                     retain = owner is not None
-                    return
+                    break
         except (GeneratorExit, asyncio.CancelledError):
             metric["finish_reason"] = metric["finish_reason"] or "abort"
             raise
@@ -417,3 +417,5 @@ class NativeExecutor:
                     if old not in self.active and old != request_id:
                         del self.stats[old]
                         break
+        if stopped and token == IM_END_ID and metric["generated_tokens"] == 1:
+            metric["first_eos_id"] = token

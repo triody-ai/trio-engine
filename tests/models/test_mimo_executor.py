@@ -158,3 +158,65 @@ def test_no_external_executor(tmp_path, monkeypatch):
     for kwargs in ({"tp": 2}, {"sessions": 2}):
         with pytest.raises(ValueError, match="one live"):
             build(tmp_path, **kwargs)
+
+
+def test_first_im_end_leaves_only_the_sample_pending(tmp_path):
+    config, _ = checkpoint(tmp_path, packed=True, vocab_size=151680)
+    config.update(image_token_id=50, audio_token_id=51, max_position_embeddings=1024)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    tokenizer = Tokenizer(WordLevel({"click": 7, "[]": 1294}))
+    worker = NativeExecutor(
+        tmp_path,
+        tokenizer,
+        None,
+        context=1024,
+        memory=192 << 20,
+        sessions=1,
+        batch=512,
+        device="cpu",
+        dtype=torch.float32,
+    )
+    steps, choices = [], []
+    forward = worker.model.forward
+
+    def controlled(batch, *args, **kwargs):
+        logits = forward(batch, *args, **kwargs)
+        steps.extend((s.start, list(s.tokens)) for s in kwargs["steps"])
+        if logits is not None:
+            logits.fill_(-1e4)
+            logits[0, choices.pop(0)] = 0
+        return logits
+
+    worker.model.forward = controlled
+    prompt = [3, 4, 5]
+
+    async def reply(ids, tokens):
+        steps.clear()
+        choices[:] = tokens
+        stream = worker.generate(ids, {}, {}, limit=len(tokens), request_id="turn", owner="alice")
+        return "".join([text async for text, _ in stream]), worker.stats["turn"]
+
+    async def exercise():
+        for q in (18, 512, 748):
+            text, stats = await reply(prompt, [151645])
+            assert text == "" and stats["first_eos_id"] == 151645
+            assert stats["generated_tokens"] == 1 and stats["decode_ms"] == 0 and stats["finish_reason"] == "stop"
+            assert steps == [(0, prompt)] and worker.tokens == prompt + [151645]
+            tail = [151645] + [6] * (q - 1)
+            text, stats = await reply(prompt + tail, [7, 151645])
+            assert text == "click" and "first_eos_id" not in stats
+            assert stats["cached_tokens"] == len(prompt)
+            assert steps == [(3 + i, tail[i : i + 512]) for i in range(0, q, 512)] + [(3 + q, [7])]
+        for tokens in ([151643], [151672], [1294, 151645], [7]):
+            _, stats = await reply(prompt, tokens)
+            assert "first_eos_id" not in stats
+        choices.append(151645)
+        stream = worker.generate(prompt, {}, {}, limit=1, request_id="turn", owner="alice")
+        assert await anext(stream) == ("", 1)
+        await stream.aclose()
+        assert "first_eos_id" not in worker.stats["turn"]
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        worker.shutdown()
