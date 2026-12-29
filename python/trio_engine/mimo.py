@@ -29,6 +29,7 @@ from .models.mimo_input import (
     ANSWER,
     AUDIO,
     END,
+    IM_END_ID,
     IMAGE,
     MAX_PCM,
     MODEL,
@@ -170,6 +171,16 @@ class Live:
                 self.counters["first_tokens"] += 1
             self.counters["elapsed_ms"] += round((time.perf_counter() - t) * 1000)
 
+        if (
+            result is not None
+            and not silent
+            and not started
+            and result.get("finish_reason") == "stop"
+            and stats.get("generated_tokens") == 1
+            and raw.get("first_eos_id") == IM_END_ID
+        ):
+            result["first_eos_id"] = IM_END_ID
+
     async def warm(self, prompt, owner):
         # The caller has already admitted this exact prefix.
         async for _ in self.generate(prompt, 1, silent=True, owner=owner):
@@ -214,10 +225,13 @@ class Live:
         meta = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": MODEL}
 
         def response(field, part, reason):
+            choice = {"index": 0, field: part, "finish_reason": reason}
+            if body.get("live_eos") is True and not body.get("prefill_only") and "first_eos_id" in result:
+                choice["first_eos_id"] = result["first_eos_id"]
             return {
                 **meta,
                 "object": "chat.completion.chunk" if field == "delta" else "chat.completion",
-                "choices": [{"index": 0, field: part, "finish_reason": reason}],
+                "choices": [choice],
             }
 
         result = {}
@@ -274,6 +288,8 @@ class Conversation:
         if kind in ("paused", "done", "interrupted"):
             # The generation is fenced here. Publish once, never again on
             # the subsequent session finish or an interrupt while parked.
+            if kind == "interrupted" or not self.live_eos:
+                self.result.pop("first_eos_id", None)
             self.result.pop("finish_reason", None)
             fields.update(self.result)
             self.result = {}
@@ -363,6 +379,7 @@ class Conversation:
         await self.launch(prefix, False)
 
     async def admit(self, body):
+        self.live_eos = body.get("live_eos") is True
         if body.get("type") == "project":
             return await self.project(body)
         if self.projected:

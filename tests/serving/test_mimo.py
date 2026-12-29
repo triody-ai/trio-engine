@@ -567,3 +567,88 @@ def test_cli_serves_the_pinned_model_on_only_the_requested_devices(tmp_path, mon
         )
     ]
     assert os.environ["CUDA_VISIBLE_DEVICES"] == "4,5"
+
+
+@pytest.fixture
+def eos_client():
+    class Stops(Worker):
+        async def generate(self, *args, request_id, prefill_only, **kwargs):
+            if prefill_only:
+                return
+            yield "", 1
+            self.stats[request_id] = dict(generated_tokens=1, finish_reason="stop", first_eos_id=151645)
+
+    tokenizer = SimpleNamespace(encode=lambda s, **kw: SimpleNamespace(ids=list(s)))
+    with TestClient(application(Live(Stops(), tokenizer, 32768))) as http:
+        yield http
+
+
+def test_opt_in_first_eos_on_final_chat_choice(eos_client):
+    body = start(text("observe"), max_tokens=1)
+
+    def chat(**options):
+        return eos_client.post("/v1/chat/completions", json={**body, **options})
+
+    expected = dict(index=0, message=dict(role="assistant", content=""), finish_reason="stop")
+    assert chat().json()["choices"] == [expected]
+    for flag in (False, "true", 1):
+        assert chat(live_eos=flag).json()["choices"] == [expected]
+    assert chat(live_eos=True).json()["choices"] == [dict(expected, first_eos_id=151645)]
+    data, done = chat(live_eos=True, stream=True).text.strip().split("\n\n")
+    assert done == "data: [DONE]"
+    assert json.loads(data.removeprefix("data: "))["choices"] == [
+        dict(index=0, delta={}, finish_reason="stop", first_eos_id=151645)
+    ]
+
+
+def test_first_eos_belongs_to_one_projection(eos_client):
+    with eos_client.websocket_connect("/v1/duplex") as ws:
+        for i, flag in enumerate((True, False, True)):
+            ws.send_json(start(text("observe"), type="project", input_id=i, live_eos=flag))
+            assert ws.receive_json()["first_position"] == i
+            expected = dict(type="paused", input_id=i, position=i, generated_tokens=1)
+            if flag:
+                expected["first_eos_id"] = 151645
+            assert ws.receive_json() == expected
+        ws.send_json(dict(type="finish", input_id=2))
+        assert ws.receive_json() == dict(type="done", input_id=2, finish_reason="stop")
+
+
+def test_prefill_only_never_confirms_a_quiet_turn(eos_client):
+    with eos_client.websocket_connect("/v1/duplex") as ws:
+        ws.send_json(start(text("observe"), prefill_only=True, live_eos=True))
+        assert ws.receive_json()["prefill_only"]
+        ws.send_json(dict(type="finish", input_id=0))
+        assert ws.receive_json() == dict(type="done", input_id=0, finish_reason="stop")
+
+
+@pytest.mark.parametrize(
+    "piece,count,reason,token",
+    [
+        ("", 1, "stop", None),
+        ("", 1, "stop", 151672),
+        ("", 1, "length", 151645),
+        ("", 2, "stop", 151645),
+        ("click", 1, "stop", 151645),
+    ],
+)
+def test_empty_or_inconsistent_completion_cannot_confirm_im_end(piece, count, reason, token):
+    class Incomplete(Worker):
+        async def generate(self, *args, request_id, **kwargs):
+            yield piece, count
+            self.stats[request_id] = dict(generated_tokens=count, finish_reason=reason, first_eos_id=token)
+
+    tokenizer = SimpleNamespace(encode=lambda s, **kw: SimpleNamespace(ids=list(s)))
+    with TestClient(application(Live(Incomplete(), tokenizer, 32768))) as http:
+        body = start(text("observe"), live_eos=True)
+        choice = http.post("/v1/chat/completions", json=body).json()["choices"][0]
+        assert "first_eos_id" not in choice
+
+
+def test_first_eos_at_budget_is_a_terminal_done(eos_client):
+    with eos_client.websocket_connect("/v1/duplex") as ws:
+        ws.send_json(start(text("observe"), max_tokens=1, live_eos=True))
+        assert ws.receive_json()["first_position"] == 0
+        assert ws.receive_json() == dict(
+            type="done", input_id=0, generated_tokens=1, first_eos_id=151645, finish_reason="stop"
+        )

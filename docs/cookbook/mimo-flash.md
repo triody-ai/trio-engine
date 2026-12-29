@@ -38,6 +38,25 @@ A reference saves transfer. KV reuse also requires that the complete prior expan
 
 For HTTP compatibility, `/v1/chat/completions` accepts a complete prompt each time. Anonymous calls never retain KV. When `TRIO_API_KEY` is configured, an authenticated client can supply the same opaque `X-Trio-Session` header of up to 128 characters on consecutive calls. Only one stream can remain resident. Changing identity drops it. Use a separate opaque identity for each conversation within this single-key trust boundary. HTTP accepts fresh attachments, with no `media_ref` protocol.
 
+## Quiet Live turns
+
+Set `"live_eos": true` on each chat request or duplex input that needs the signal.
+Only the JSON boolean enables it. The prompt controls whether the model speaks.
+The flag reports a natural stop. It never forces a token or rewrites `[]`.
+
+When the first sample is `<|im_end|>` (151645), prefill completes the turn.
+The model generates one token, no visible text and no separate decode step.
+Look for `"first_eos_id": 151645` in the final HTTP or SSE choice with
+`finish_reason="stop"`, or in the matching duplex `paused` or `done` event.
+For SSE, wait for `[DONE]`. For duplex, check the current `input_id`.
+Discard superseded or failed requests. Empty content alone does not confirm silence.
+Other stop tokens, later stops, interruptions and prefix-only inputs omit this field.
+
+On the next full projection, keep the empty assistant turn as
+`{"role":"assistant","content":""}`. The template supplies its end marker.
+The scheduler consumes that pending sample once with the next input.
+A retained append already owns the marker.
+
 ## Duplex behavior
 
 A start request can enable retain and pause_on_eos and reserve max_tokens across turns. Each append increments input_id. A prefill_only input warms a prefix without sampling. Only published output survives an interruption. For a new user turn append the rendered role boundaries, including an end marker after an interruption that sets needs_eos. Media parts carry no template markers. Supply a data URI for an inline JPEG or PNG, or input_audio with base64 mono WAV.
