@@ -10,7 +10,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from trio_engine.models.mimo_input import ANSWER, AUDIO, END, IMAGE, fragment
+from trio_engine.models.mimo_input import ANSWER, AUDIO, END, IM_END_ID, IMAGE, fragment
 
 
 def load(path):
@@ -36,7 +36,19 @@ def load(path):
     return trace, events, hashlib.sha256(raw).hexdigest()
 
 
-def render(cut):
+def quiet_prompt(text):
+    """Change the captured hosted transport rule, preserving task and action rules."""
+    marker = "空回复必须用 [] 表示"
+    if marker not in text:
+        raise ValueError("--live-eos requires the hosted Taco silence rule")
+    text = text.replace(marker, "静默时立即结束本轮，不生成任何文字或空格")
+    text = text.replace("只输出 []", "直接结束本轮").replace("静默只写 []", "静默时留空")
+    if "[]" in text.replace("禁止 []", ""):
+        raise ValueError("unrecognized silence instruction")
+    return text
+
+
+def render(cut, *, live_eos=False):
     """Keep Taco's logical roles inside user parts. Convert only the WAV envelope."""
     messages = []
     parts = []
@@ -44,7 +56,12 @@ def render(cut):
         role, content = message["role"], message["content"]
         parts.append(("template", ANSWER if role == "assistant" else f"<|im_start|>{role}\n"))
         if role != "user":
-            messages.append(message)
+            if live_eos:
+                if role == "system":
+                    content = quiet_prompt(content)
+                elif role == "assistant" and content == "[]":
+                    content = ""
+            messages.append({**message, "content": content})
             parts.extend([(role, content), ("template", END)])
             continue
         wire = []
@@ -135,7 +152,7 @@ def native(path, context):
     return worker
 
 
-async def generate(worker, prompt, parts, cut, previous, owner):
+async def generate(worker, prompt, parts, cut, previous, owner, *, live_eos=False):
     probe = Projection()
     key = str(cut["cut"])
     started = time.perf_counter()
@@ -155,13 +172,29 @@ async def generate(worker, prompt, parts, cut, previous, owner):
         raise ValueError("invalid native counters")
     encoding = worker.tokenizer.encode(prompt.text, add_special_tokens=False)
     roles = ownership(prompt.text, parts, encoding, probe.tokens, worker.model.c["vocab_size"])
+    text = "".join(chunks)
+    match = metrics["finish_reason"] == "stop" and text.strip() == cut["expected"]
+    if live_eos:
+        if len(worker.tokens) != total + metrics["generated_tokens"]:
+            raise ValueError("inconsistent generated token history")
+        metrics["first_generated_id"] = worker.tokens[total]
+        if cut["expected"] == "[]":
+            match = (
+                metrics.get("first_eos_id") == IM_END_ID
+                and metrics["first_generated_id"] == IM_END_ID
+                and metrics["generated_tokens"] == 1
+                and metrics["finish_reason"] == "stop"
+                and not text
+            )
+    else:
+        metrics.pop("first_eos_id", None)
     metrics.update(
         service_ms=elapsed,
         uncached_tokens=total - cached,
         cached_by_role=Counter(roles[:cached]),
         uncached_by_role=Counter(roles[cached:]),
         prefix=probe.compare(previous, cached),
-        exact_match=metrics["finish_reason"] == "stop" and "".join(chunks).strip() == cut["expected"],
+        exact_match=match,
     )
     return metrics, probe.tokens
 
@@ -171,7 +204,7 @@ def percentiles(values):
     return dict(n=len(values), **{f"p{p}": round(values[math.ceil(len(values) * p / 100) - 1], 3) for p in (50, 95)})
 
 
-async def replay(path, worker=None):
+async def replay(path, worker=None, *, live_eos=False):
     trace, events, digest = load(path)
     result = dict(
         trace_sha256=digest,
@@ -181,6 +214,8 @@ async def replay(path, worker=None):
         offered=len(trace["cuts"]),
         cuts=[],
     )
+    if live_eos:
+        result["live_eos"] = True
     duration = trace["cuts"][-1]["at_ms"] / 1000
     if duration > 0:
         result.update(scripted_events_hz=len(events) / duration, scripted_cuts_hz=len(trace["cuts"]) / duration)
@@ -192,7 +227,7 @@ async def replay(path, worker=None):
         row["oldest_event_ms"] = events[cut["delta"][0]]["at_ms"]
         row["trigger"] = Counter(events[n]["role"] for n in cut["delta"])
         row["expected"] = "silent" if cut["expected"] == "[]" else "action"
-        prompt, parts = render(cut)
+        prompt, parts = render(cut, live_eos=live_eos)
         row["images"] = [i.value.size for i in prompt.items if i.kind == "image"]
         row["audio_ms"] = [len(i.value[0]) * 1000 / i.value[1] for i in prompt.items if i.kind == "audio"]
         row["rendered_utf8_bytes_by_role"] = Counter()
@@ -202,11 +237,16 @@ async def replay(path, worker=None):
             due = origin + cut["at_ms"] / 1000
             await asyncio.sleep(max(0, due - time.perf_counter()))
             row["late_ms"] = (time.perf_counter() - due) * 1000
-            metrics, previous = await generate(worker, prompt, parts, cut, previous, owner)
+            metrics, previous = await generate(worker, prompt, parts, cut, previous, owner, live_eos=live_eos)
             row.update(metrics)
         result["cuts"].append(row)
     if worker is not None:
         rows = result["cuts"]
+        if live_eos:
+            result["silent_on_action"] = sum(
+                r["expected"] == "action" and r.get("first_eos_id") == IM_END_ID for r in rows
+            )
+            result["silent_matches"] = sum(r["expected"] == "silent" and r["exact_match"] for r in rows)
         by_load = {}
         for row in rows:
             bucket = "<=8k" if row["prompt_tokens"] <= 8192 else ">8k"
@@ -230,10 +270,11 @@ def main():
     parser.add_argument("trace", type=Path)
     parser.add_argument("--native", type=Path, metavar="CHECKPOINT", help="run local Trio instead of offline audit")
     parser.add_argument("--context", type=int, default=32768)
+    parser.add_argument("--live-eos", action="store_true", help="ask for a natural first im_end on quiet turns")
     args = parser.parse_args()
     worker = native(args.native, args.context) if args.native is not None else None
     try:
-        result = asyncio.run(replay(args.trace, worker))
+        result = asyncio.run(replay(args.trace, worker, live_eos=args.live_eos))
         if worker is not None:
             result["tokenizer_sha256"] = hashlib.sha256((args.native / "tokenizer.json").read_bytes()).hexdigest()
             result["context"] = args.context

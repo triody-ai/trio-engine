@@ -49,7 +49,8 @@ The model generates one token, no visible text and no separate decode step.
 Look for `"first_eos_id": 151645` in the final HTTP or SSE choice with
 `finish_reason="stop"`, or in the matching duplex `paused` or `done` event.
 For SSE, wait for `[DONE]`. For duplex, check the current `input_id`.
-Discard superseded or failed requests. Empty content alone does not confirm silence.
+Discard superseded or failed requests. After an HTTP disconnect, the worker
+may still finish. Neither retained KV nor empty content confirms silence.
 Other stop tokens, later stops, interruptions and prefix-only inputs omit this field.
 
 On the next full projection, keep the empty assistant turn as
