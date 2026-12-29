@@ -195,10 +195,10 @@ def session(bench, model, pages, state, rows, *, fused=None):
                     assert mask is not None and native._use_global_prefill(spec, x, len(kv), sink)
                     hits[1 + int(len(x) == 512)] += 1
                     odd = len(kv) % 2
-                    if arm in "FH" or (odd and (arm == "K" or (arm in "EG" and len(x) == 512))):
+                    if arm in "FH" or (odd and (arm in "KP" or (arm in "EG" and len(x) == 512))):
                         args = x.view(len(x), 4, 16, 192), *kv.split((768, 512), -1)
-                        if arm == "K":
-                            return fused(*args, k8=True, launches=replaced)
+                        if arm in "KP":
+                            return fused(*args, k8=True, pack=arm == "P", launches=replaced)
                         replaced.append((len(x), len(kv)))
                         return fused(*args, bk=32) if arm == "G" else fused(*args)
                     if arm in "BCD" and (len(x) < 512 or arm != "B"):
@@ -232,10 +232,10 @@ def session(bench, model, pages, state, rows, *, fused=None):
             elapsed = (time.perf_counter() - start) * 1000
             peak = torch.cuda.max_memory_allocated()
         assert hits == [9, 63, 63] and len(logits) == 39
-        if arm in "EFGHK":
+        if arm in "EFGHKP":
             issued = [(len(s.tokens), s.start + len(s.tokens)) for s in requests if len(s.tokens) >= 128]
-            if arm == "K":
-                issued = [(q, n) for q, n in issued if n % 2]
+            if arm in "KP":
+                issued = [(q, n, arm == "P") for q, n in issued if n % 2]
             if arm in "EG":
                 issued = [(q, n) for q, n in issued if q == 512 and n % 2]
             assert replaced == [shape for shape in issued for _ in range(9)] and replaced
@@ -253,14 +253,20 @@ def session(bench, model, pages, state, rows, *, fused=None):
 
 def measure(seed, total, case, arms, run):
     meta = {}
-    if arms in ("AH", "AK") and total in UNPADDED:
+    if arms in ("AH", "AK", "AKP") and total in UNPADDED:
         end = list(replay(total))[-1]
         meta = dict(fixture="unpadded", last_turn=end.turn, last_cap=end.cap, baseline="A")
         meta["sampling"] = "scripted" if case == "session" else "none"
     for arm in arms:
         run(arm)
-    for rep in range(5):
-        for arm in arms[rep % len(arms) :] + arms[: rep % len(arms)]:
+    # Balance position and predecessor over the six permutations in the three-way trial.
+    orders = (
+        ("AKP", "KPA", "PAK", "PKA", "APK", "KAP")
+        if arms == "AKP"
+        else (arms[i % len(arms) :] + arms[: i % len(arms)] for i in range(5))
+    )
+    for rep, order in enumerate(orders):
+        for arm in order:
             ms, peak = run(arm)
             row = dict(seed=seed, total=total, case=case, rep=rep, arm=arm, ms=ms, peak=peak)
             print(json.dumps(row | meta), flush=True)

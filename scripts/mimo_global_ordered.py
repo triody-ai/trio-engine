@@ -25,17 +25,27 @@ def _query(X, row, valid_row, BM: tl.constexpr):
 
 
 @triton.jit
-def _dot(query, K, col, valid_col, g, ODD: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
+def _expand_query(x, BM: tl.constexpr):
+    return tl.reshape(
+        tl.permute(tl.reshape(tl.join(x, tl.full((BM, 64), 0.0, tl.bfloat16)), (BM, 8, 8, 2)), (0, 1, 3, 2)),
+        (BM, 128),
+    )
+
+
+@triton.jit
+def _dot(
+    query, K, col, valid_col, g, ODD: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, EXPANDED: tl.constexpr = False
+):
     acc = tl.full((BM, BN), 0.0, tl.float32)
     for i in tl.static_range(3):
         c = i * 64 + tl.arange(0, 64)
         x = query[i]
         k = tl.load(K + col[None, :] * 1280 + g * 192 + c[:, None], mask=valid_col[None, :], other=0.0)
         if ODD:
-            x2 = tl.reshape(
-                tl.permute(tl.reshape(tl.join(x, tl.full((BM, 64), 0.0, tl.bfloat16)), (BM, 8, 8, 2)), (0, 1, 3, 2)),
-                (BM, 128),
-            )
+            if EXPANDED:
+                x2 = x
+            else:
+                x2 = _expand_query(x, BM)
             k2 = tl.reshape(
                 tl.permute(tl.reshape(tl.join(k, tl.full((64, BN), 0.0, tl.bfloat16)), (8, 8, BN, 2)), (0, 3, 1, 2)),
                 (128, BN),
@@ -104,12 +114,34 @@ def _finish(PART, RESULT, ROWS, BM: tl.constexpr, SUM: tl.constexpr):
 
 @triton.jit(do_not_specialize=["Q", "N", "M"])
 def _output(
-    X, K, V, MX, DEN, Y, EXPECTED, WRONG, PITCH, EXTRA, Q, N, M, ODD: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr
+    X,
+    K,
+    V,
+    MX,
+    DEN,
+    Y,
+    EXPECTED,
+    WRONG,
+    PITCH,
+    EXTRA,
+    Q,
+    N,
+    M,
+    ODD: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    PACKED: tl.constexpr = False,
 ):
     group = tl.program_id(1)
     m = tl.program_id(0) * BM + tl.arange(0, BM)
     row = group * M + m
     query = _query(X, row, m < M, BM)
+    if PACKED:
+        query = (
+            _expand_query(query[0], BM),
+            _expand_query(query[1], BM),
+            _expand_query(query[2], BM),
+        )
     seen = N - Q + 1 + m % Q
     off = tl.arange(0, BN)
     d = tl.arange(0, 128)
@@ -127,7 +159,7 @@ def _output(
         p = i + off
         col = tl.where(p < front, p, p - pad)
         valid = ((p < front) | (p >= front + pad)) & (col < N)
-        z = _dot(query, K, col, valid, group, ODD, BM, BN)
+        z = _dot(query, K, col, valid, group, ODD, BM, BN, PACKED)
         raw = tl.where(col[None, :] < seen[:, None], z.to(tl.float32), -float("inf"))
         scaled = (raw * 0.07216878364870322).to(tl.bfloat16, fp_downcast_rounding="rtne")
         nums = libdevice.exp(scaled.to(tl.float32) - mx[:, None])

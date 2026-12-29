@@ -204,3 +204,26 @@ PYTHONPATH=python python scripts/mimo_global_max.py --k8
 PYTHONPATH=python python scripts/mimo_global_max.py --k8 --unpadded 522870
 PYTHONPATH="$tmp/python:$tmp/scripts" python scripts/mimo_global_max.py --k8 --unpadded 522870 --turn "$MODEL_DIR"
 ```
+
+### Pack odd queries once in the output pass
+
+`--k8=pack` runs A, K and P. P uses K's statistics and moves the three
+query permutations ahead of the loop over 32-key tiles. The key layout,
+causal mask, probability rounding and PV order stay fixed. The benchmark
+checks the compiled Triton specialization on each K and P launch. It
+compares both with A on the same stress inputs, random inputs and scripted
+session. Each seed uses one warmup per arm and all six orders for timing.
+Compare P with K to isolate packing, then P with A for the full effect.
+Bare `--k8` still runs five paired repetitions of A and K.
+
+Offline SM103 compilation reduced registers per thread from 182 to 97
+in the timed odd output kernel and from 250 to 199 in the probability
+check. Dynamic shared memory per block rose from 16,392 to 114,696 bytes.
+B300 timing and numerical equivalence remain unverified. This comparison
+covers odd key counts above 32,000 in the fixtures, with no production
+dispatch change.
+
+```sh
+PYTHONPATH=python python scripts/mimo_global_max.py --k8=pack
+PYTHONPATH="$tmp/python:$tmp/scripts" python scripts/mimo_global_max.py --k8=pack --unpadded 522870 --turn "$MODEL_DIR"
+```

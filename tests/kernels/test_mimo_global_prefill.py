@@ -248,13 +248,20 @@ def test_unpadded_growth_keeps_one_prefix(growth):
 
 
 @pytest.mark.parametrize("total", [471859, 524288, 522870])
-def test_ordered_sampling_metadata(growth, total, capsys):
+@pytest.mark.parametrize("arms", ["AH", "AK", "AKP"])
+def test_ordered_sampling_metadata(growth, total, arms, capsys):
+    import itertools
     import json
 
     for case in ("session", (294, 517761)):
-        growth.measure(831, total, case, "AH", lambda arm: (0, 0))
+        growth.measure(831, total, case, arms, lambda arm: (0, 0))
         records = [json.loads(s) for s in capsys.readouterr().out.splitlines()]
-        assert len(records) == 10 and {r["arm"] for r in records} == {"A", "H"}
+        order = [r["arm"] for r in records]
+        if arms == "AKP":
+            reps = [tuple(r["arm"] for r in batch) for _, batch in itertools.groupby(records, key=lambda r: r["rep"])]
+            assert sorted(reps) == sorted(itertools.permutations(arms))
+        else:
+            assert "".join(order) == (arms + arms[::-1]) * 2 + arms
         for r in records:
             if total == 522870:
                 assert (r["fixture"], r["baseline"], r["last_turn"], r["last_cap"]) == ("unpadded", "A", 729, 1420)
@@ -418,13 +425,17 @@ def test_ordered_recompute_matches_native(growth, q, n):
 
 
 @pytest.mark.parametrize("total", [471859, 524288, 471624, 471916, 521596, 522870])
-def test_k8_statistics_only_on_odd_widths(growth, total, monkeypatch):
+@pytest.mark.parametrize("pack", [False, True])
+def test_k8_statistics_only_on_odd_widths(growth, total, pack, monkeypatch):
     import sys
     from unittest.mock import MagicMock
 
     import mimo_global_max as trial
 
     kernels = SimpleNamespace(_finish=MagicMock(), _output=MagicMock(), _stats=MagicMock())
+    kernels._output.arg_names = ["PACKED"]
+    output = kernels._output.__getitem__.return_value
+    output.return_value.src.constants = {(0,): pack}
     monkeypatch.setitem(sys.modules, "mimo_global_ordered", kernels)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda x: x.is_meta))
     monkeypatch.setattr(torch.Tensor, "data_ptr", lambda x: x.storage_offset() * x.element_size())
@@ -449,25 +460,37 @@ def test_k8_statistics_only_on_odd_widths(growth, total, monkeypatch):
             x = torch.empty((q, 13568), dtype=torch.bfloat16)[:, :12288].view(q, 4, 16, 192)
             k, v = x.new_empty((n, 1280)).split((768, 512), -1)
             if n % 2:
-                assert trial.ordered(x, k, v, k8=True, launches=launches).shape == (q, 8192)
+                assert trial.ordered(x, k, v, k8=True, pack=pack, launches=launches).shape == (q, 8192)
+                assert output.call_args.kwargs["PACKED"] is pack
                 expected.append((q, n))
                 shifted = x.new_empty((n, 1280))[:, 1:769]
                 with pytest.raises(AssertionError):
-                    trial.ordered(x, shifted, v, k8=True)
+                    trial.ordered(x, shifted, v, k8=True, pack=pack)
             else:
                 with pytest.raises(AssertionError):
-                    trial.ordered(x, k, v, k8=True)
-    assert launches == expected and expected
+                    trial.ordered(x, k, v, k8=True, pack=pack)
+    assert launches == [(q, n, pack) for q, n in expected] and expected
     assert calls == [(name, q, n) for q, n in expected for name in ("peak", "denom")]
     kernels._stats.__getitem__.assert_not_called()
     assert kernels._finish.__getitem__.call_count == 2 * len(expected)
     assert kernels._output.__getitem__.call_count == len(expected)
+    with torch.device("meta"):
+        k, v = x.new_empty((40961, 1280)).split((768, 512), -1)
+        with pytest.raises(AssertionError):
+            trial.ordered(x, k, v, pack=True)
+        with pytest.raises(AssertionError):
+            trial.ordered(x, k[:31999], v[:31999], k8=True, pack=pack)
+        # A stale specialization would silently benchmark the wrong loop with identical values.
+        output.return_value.src.constants = {(0,): not pack}
+        with pytest.raises(AssertionError):
+            trial.ordered(x, k, v, k8=True, pack=pack)
 
 
 @pytest.mark.skipif(not B300, reason="requires B300")
 def test_k8_stats_match_native(growth):
     import mimo_global_max as trial
 
-    run = trial.layer(128, 40961, stream=True, k8=True)
+    run = trial.layer(128, 40961, stream=True, k8=True, pack=True)
     run("A")
     run("K")
+    run("P")
