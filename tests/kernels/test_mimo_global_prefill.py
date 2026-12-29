@@ -191,3 +191,45 @@ def test_aligned_tail(q, n, monkeypatch):
     run = layer(q, n)
     run(False)
     run(True)
+
+
+@pytest.fixture
+def growth(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import mimo_global_growth
+
+    return mimo_global_growth
+
+
+@pytest.mark.parametrize("total,turns,chunks", [(471859, 657, 1241), (524288, 729, 1378)])
+def test_live_sequence(growth, total, turns, chunks):
+    rows = list(growth.replay(total))
+    assert len(rows) == turns and sum(1 + r.full for r in rows) == chunks
+    assert [r.q for r in rows[-8:]] == [291, 294, 302, 305, 213, 89, 336, 249]
+    assert rows[-1].k + rows[-1].samples == total
+
+    def request(model, pages, state, start, tokens):
+        return SimpleNamespace(start=start, tokens=tokens, sample=True)
+
+    model = SimpleNamespace(cfg=SimpleNamespace(eos=(151645,)))
+    steps = list(growth.steps(SimpleNamespace(request=request), model, [], [], rows[-8:]))
+    assert len(steps) == 46 and sum(s.sample for s in steps) == 39
+    assert sum(s.tokens[0] == 151645 for s in steps) == 8
+    assert all(a.start + len(a.tokens) == b.start for a, b in zip(steps, steps[1:]))
+    assert steps[-1].start + 1 == total - 1
+
+
+@pytest.mark.parametrize("n", [513, 514, 520, 527])
+def test_temporal_tile_hides_future_keys(growth, n):
+    pitch = n + (-n % (8 if n % 2 else 16) if n % 8 else 0)
+    lead = pitch - n if n % 2 == 0 else 0
+    storage = torch.full((2, 288, pitch), torch.nan, dtype=torch.bfloat16)
+    growth.mask_first_tile(storage[..., :n])
+    logical = storage[..., lead : lead + n]
+    cols = torch.arange(n)
+    logical.masked_fill_(cols > torch.arange(n - 288, n)[:, None], -torch.inf)
+    expected = cols > torch.arange(n - 512, n - 224)[:, None]
+    assert torch.equal(torch.isneginf(logical), expected.expand_as(logical))
+    assert storage.isnan().sum() == 2 * ((~expected).sum() + 288 * (pitch - n))

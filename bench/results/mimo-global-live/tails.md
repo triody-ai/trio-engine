@@ -108,3 +108,8 @@ residency to one block per SM. The four median times were 7.83–8.14×
 the control. Run 54 compared 128-byte and 256-byte L2 load hints and
 a policy retaining the first 64 KiB. Their medians were 8–12% slower.
 These checks matched output bits. Neither test measured HBM traffic.
+
+## Continuous growth
+
+The [continuous fixture](growth.md) has no tail-length overlap with the six
+measured cases above. Its single-layer and eight-turn checks remain unmeasured.
