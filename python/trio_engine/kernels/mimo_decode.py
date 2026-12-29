@@ -86,3 +86,50 @@ def gather(layer, address):
     out = layer.new_empty(n, 1280)
     _read[(triton.cdiv(n, 2),)](layer, out, *address, n, *layer.stride()[:3], num_warps=2)
     return out
+
+
+@triton.jit(do_not_specialize=["n"])
+def _pv_segments(W, V, T, n, PARTS: tl.constexpr):
+    # SM103 SIMT restarts its segments at each partition boundary.
+    SEGMENT: tl.constexpr = 512 // PARTS
+    p = tl.program_id(1)
+    length = (n + PARTS - 1) // PARTS
+    blocks = (length + SEGMENT - 1) // SEGMENT
+    part = p // blocks
+    start = part * length + (p % blocks) * SEGMENT
+    end = tl.minimum(tl.minimum((part + 1) * length, n), start + SEGMENT)
+    # Four adjacent queries share one KV head. Reuse one load of each V tile.
+    row = tl.program_id(0) // 2 * 4 + tl.arange(0, 4)
+    col = tl.program_id(0) % 2 * 64 + tl.arange(0, 64)
+    a = W + row * n
+    b = V + tl.program_id(0) // 8 * 128 + col
+    acc = tl.full((4, 64), 0.0, tl.float32)
+    for k in tl.range(start, end, loop_unroll_factor=8):
+        w = tl.load(a + k).to(tl.float32)
+        v = tl.load(b + k * 1280).to(tl.float32)
+        acc = tl.fma(tl.broadcast_to(w[:, None], (4, 64)), tl.broadcast_to(v[None, :], (4, 64)), acc)
+    tl.store(T + p * 8192 + row[:, None] * 128 + col[None, :], acc)
+
+
+@triton.jit(do_not_specialize=["blocks"])
+def _pv_finish(T, O, blocks, PARTS: tl.constexpr):
+    off = tl.program_id(0) * 32 + tl.arange(0, 32)
+    out = tl.full((32,), 0.0, tl.float32)
+    for j in tl.static_range(PARTS):
+        acc = tl.full((32,), 0.0, tl.float32)
+        for i in tl.range(0, blocks, loop_unroll_factor=16):
+            acc = acc + tl.load(T + (j * blocks + i) * 8192 + off)
+        out = out + acc
+    tl.store(O + off, out)
+
+
+def odd_pv(weights, values):
+    """Accumulate each partition in segment order, then round just the final result."""
+    n = len(values)
+    blocks = triton.cdiv(n, 512)
+    parts = 4 if n <= 32767 else 2
+    partials = weights.new_empty(parts * blocks, 8192, dtype=torch.float32)
+    out = weights.new_empty(1, 8192)
+    _pv_segments[(32, parts * blocks)](weights, values, partials, n, parts, num_warps=2)
+    _pv_finish[(256,)](partials, out, blocks, parts, num_warps=1)
+    return out

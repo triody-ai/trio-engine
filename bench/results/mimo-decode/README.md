@@ -42,3 +42,20 @@ Graph capture took 87.8 ms **after** warmup. This excludes JIT and checkpoint lo
 - At 163,841 positions, nine strided PV operations accounted for 58.05 ms in an intermediate CUDA trace. A single isolated PV took 6.35 ms at that length but 0.19 ms at 163,848. Faster regrouping changed outputs. The gather instead preserves row contents, improving a standalone shuffled global KV read from 1.417 to 0.135 ms per layer at 163,841.
 - The active weights in this representation total 15.843 GB per token, including 8.965 GB of attention projections and 5.027 GB of packed experts and scales. Reading these and the visible KV once, with no workspace traffic and an assumed 8 TB/s, gives an optimistic 2.00 ms at 6,546 and 2.46 ms at 163,840. At this batch size and representation even the optimistic bandwidth estimate falls well short of 1,000× over eager. It is not a measured lower bound on other architectures.
 - The prefill work in #80 adds separate kernels. Do not multiply gains across the two stages. A future change to expert packing must revalidate the storage views. Irregular strides fall back to the eager path. The optimized path requires SM103, BF16, the release MXFP4 dimensions and a single input row. `TRIO_REFERENCE_KERNELS=1` disables it. Other torch, Triton and cuBLAS versions need independent numerical checks before deployment.
+
+## Odd-length global PV
+
+This follow-up addresses the slow parity in the previous profile. The measured SM103 batched GEMM took the SIMT path for a single query and odd K. Its output depends on the order of FP32 additions. At K = 524,287, extending K by one zero changed 1,457 of 8,192 BF16 values in one isolated test. Extending only the physical stride of the probabilities preserved the output but took 20.55 ms instead of 20.44 ms.
+
+A probe placed two opposite large values and a unit value at different positions. Whether the unit survived cancellation revealed separate 256-position segments for long contexts, restarting at the ceiling of K/2. At shorter lengths, 128-position segments restart every ceiling of K/4. The kernel reproduces that order within each segment and adds the partials in order within each half. Four adjacent queries share one tile of V. At 524,287 positions the partials occupy 64 MiB. The expert graphs are unchanged.
+
+Run `python scripts/mimo_decode_bench.py . --pv-only` on a B300 with PyTorch 2.14.0+cu130 and its default cuBLAS settings. [Raw measurements](pv.jsonl) give reference and candidate CUDA event times in ms, excluding warmup and input generation. The 28 lengths include 65,533 and 524,289 as direct probes outside the enabled range. All 688,128 BF16 values matched across three seeds, using normalized probabilities, signed weights with cancellation, and random signed weights. Other cuBLAS implementations may choose different reductions.
+
+| K | Reference median [range] ms | Four-query median [range] ms | Speedup |
+|---:|---:|---:|---:|
+| 65,535 | 2.422 [2.349, 2.468] | 0.172 [0.168, 0.188] | 14.11× |
+| 163,841 | 6.425 [6.416, 6.467] | 0.361 [0.358, 0.363] | 17.79× |
+| 471,859 | 18.484 [18.478, 18.500] | 0.914 [0.906, 0.921] | 20.22× |
+| 524,287 | 20.645 [20.633, 20.665] | 1.009 [0.993, 1.011] | 20.46× |
+
+These five alternating pairs per length measure only the multiplication of probabilities by V in one layer. At 524,288 positions the last ten decode steps hit the odd path 45 times across nine global layers. Dispatch is limited to odd K in 16,385–32,767 or 65,535–524,287. The short variant matched three seeds at all six odd positions from 32,489 through 32,499. It failed at 40,959, so the gap between the ranges retains the original contraction. Nondefault workspace settings and deterministic execution also bypass the change.

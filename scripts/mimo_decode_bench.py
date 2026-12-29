@@ -15,7 +15,6 @@ import torch
 
 from trio_engine.arena import Run, weight_bytes
 from trio_engine.batch import ArBatch
-from trio_engine.kernels import mimo_decode
 from trio_engine.models import mimo_native as tr
 
 # C1 click and SF1 progress note followed by a click. No audio, images or prompts.
@@ -95,12 +94,66 @@ def assert_equal(x, y):
     assert torch.isfinite(x).all() and torch.equal(x.view(torch.uint8), y.view(torch.uint8))
 
 
+def measure_pv(length, seed):
+    from trio_engine.kernels import mimo_decode
+
+    torch.manual_seed(seed)
+    kv = torch.randn((length, 1280), device="cuda", dtype=torch.bfloat16)
+    values = kv[:, 768:].view(length, 4, 128)
+    weights = torch.randn((64, 1, length), device="cuda", dtype=torch.bfloat16)
+    if seed == 831:
+        weights = weights.softmax(-1, dtype=torch.float32).bfloat16()
+    if seed == 1729:
+        weights[..., ::17] = 0
+        values[::71] = 256
+        values[1::71] = -256
+
+    def reference():
+        return torch.einsum("hrtk,khd->thrd", weights.unflatten(0, (4, 16)), values).reshape(1, -1)
+
+    def candidate():
+        return mimo_decode.odd_pv(weights, values)
+
+    ref = reference()
+    assert_equal(ref, candidate())
+    times = [[], []]
+    if seed == 831 and length in (65535, 163841, 471859, 524287):
+        for i in range(5):
+            for arm in (1, 0) if i % 2 == 0 else (0, 1):
+                start, end = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+                start.record()
+                out = (reference, candidate)[arm]()
+                end.record()
+                end.synchronize()
+                times[arm].append(round(start.elapsed_time(end), 4))
+                assert_equal(ref, out)
+    print(json.dumps(dict(n=length, seed=seed, errors=0, ms=times)), flush=True)
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path")
     parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument(
+        "--pv-only", action="store_true", help="compare the one-token weighted values without a checkpoint"
+    )
     args = parser.parse_args()
+    from trio_engine.kernels import mimo_decode
+
+    if args.pv_only:
+        # Include a length outside each dispatch boundary to stress the kernel directly.
+        # fmt: off
+        lengths = (
+            65533, 65535, 65537, 67001, 98303, 120009, 131071, 131073,
+            *range(163841, 163848, 2), 205001, 262143, 262145, 368649, 413773,
+            *range(471851, 471860, 2), *range(524279, 524290, 2),
+        )
+        # fmt: on
+        for seed in (831, 1729, 4365):
+            for length in lengths:
+                measure_pv(length, seed)
+        return
     m = create(args.path)
     decoders = m.decoders
     for i, decoder in decoders.items():
@@ -122,7 +175,7 @@ def main():
         ),
         flush=True,
     )
-    gather = mimo_decode.gather
+    gather, odd_pv = mimo_decode.gather, mimo_decode.odd_pv
     for length, tokens in CASES:
         reqs = [request(m, length + i, tok) for i, tok in enumerate(tokens)]
         expected = []
@@ -138,12 +191,15 @@ def main():
         print(json.dumps(dict(length=length, exact_logits=len(reqs), vocab=ref.numel())), flush=True)
         # The middle arm isolates the KV gather on the identical expert path.
         variants = ["reference", "experts", "both", "graph"]
+        if length >= 16385:
+            variants.append("odd_pv")
         for i in range(args.repeats):
             for name in variants if i % 2 == 0 else reversed(variants):
-                m.expert_graphs = graphs if name == "graph" else {}
+                m.expert_graphs = graphs if name in ("graph", "odd_pv") else {}
                 m.decoders = {} if name == "reference" else decoders
                 read = (lambda layer, address: layer[address]) if name == "experts" else gather
-                with patch.object(mimo_decode, "gather", read):
+                product = odd_pv if name == "odd_pv" else None
+                with patch.object(mimo_decode, "gather", read), patch.object(mimo_decode, "odd_pv", product):
                     torch.cuda.synchronize()
                     start = time.perf_counter()
                     times = []

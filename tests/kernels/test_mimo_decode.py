@@ -104,3 +104,25 @@ def test_global_kv_gather():
 
 def test_reference_skips_capture():
     assert mimo._capture_experts({}, {}, {}, None) == {}
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() != (10, 3)
+    or torch.__version__ != "2.14.0+cu130",
+    reason="B300 odd-length PV",
+)
+@torch.inference_mode()
+def test_odd_global_pv():
+    from trio_engine.kernels.mimo_decode import odd_pv
+
+    torch.manual_seed(831)
+    # Keep the actual KV row stride, including the 768 key elements.
+    kv = torch.randn((524287, 1280), device="cuda", dtype=torch.bfloat16)
+    for n in (16385, 32489, 32499, 32767, 65535, 65537, 163841, 163843, 205001, 471859, 524285, 524287):
+        values = kv[:n, 768:].view(n, 4, 128)
+        scores = torch.randn((64, 1, n), device="cuda", dtype=torch.bfloat16)
+        weights = scores.softmax(-1, dtype=torch.float32).bfloat16()
+        expected = torch.einsum("hrtk,khd->thrd", weights.unflatten(0, (4, 16)), values).reshape(1, -1)
+        actual = odd_pv(weights, values)
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), n

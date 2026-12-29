@@ -93,7 +93,7 @@ def _rows(batch, lengths, offsets, ppc, tpp, window):
             yield slice(lo, hi), (pages // ppc, pages % ppc, pos % tpp), mask
 
 
-def _attend(q, kv, spec, mask, sink):
+def _attend(q, kv, spec, mask, sink, *, pv=None):
     """Broadcast each KV head over its own query group. The sink is a logit with value zero."""
     groups, dim = spec.groups, spec.dim
     k, v = kv.split((groups * dim, groups * spec.value_dim), dim=-1)
@@ -106,6 +106,8 @@ def _attend(q, kv, spec, mask, sink):
         scores = torch.cat((scores, sink[:, None, None].expand(-1, len(q), 1)), dim=-1)
     weights = F.softmax(scores, dim=-1, dtype=torch.float32)[..., : len(kv)].to(q.dtype)
     values = v.view(-1, groups, spec.value_dim)
+    if pv is not None:
+        return pv(weights, values)
     return torch.einsum("hrtk,khd->thrd", weights.unflatten(0, (groups, -1)), values).reshape(len(q), -1)
 
 
@@ -413,9 +415,22 @@ class MiMo(Stepper):
         layer[slots] = qkv[:, -spec.kv :]
         sink = self.weights.get(name + "attention_sink_bias")
         if self.decoders and len(q) == 1 and not spec.window and spec.kv == 1280:
-            from ..kernels.mimo_decode import gather
+            from ..kernels.mimo_decode import gather, odd_pv
 
-            result = _attend(q, gather(layer, rows[0][1]), spec, None, sink)
+            kv = gather(layer, rows[0][1])
+            use_pv = (
+                (16385 <= len(kv) <= 32767 or 65535 <= len(kv) <= 524287)
+                and len(kv) % 2 == 1
+                and (spec.heads, spec.groups, spec.dim, spec.value_dim) == (64, 4, 192, 128)
+                and sink is None
+                and torch.__version__ == "2.14.0+cu130"
+                and torch.version.cuda == "13.0"
+                and torch.cuda.get_device_name(q.device).startswith("NVIDIA B300")
+                and not torch.are_deterministic_algorithms_enabled()
+                and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+                and not os.environ.get("CUBLAS_WORKSPACE_CONFIG")
+            )
+            result = _attend(q, kv, spec, None, sink, pv=odd_pv if use_pv else None)
         else:
             result = torch.cat([_attend(q[span], layer[address], spec, mask, sink) for span, address, mask in rows])
         return F.linear(result, self.weights[name + "o_proj.weight"])
