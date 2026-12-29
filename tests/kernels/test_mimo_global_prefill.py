@@ -389,8 +389,26 @@ def test_ordered_launches_cover_live_rows(growth, total, monkeypatch):
     assert kernels._output.__getitem__.call_count == 14
 
 
+def test_ordered_rounding_probe(growth):
+    import mimo_global_max as trial
+
+    x = torch.zeros((1, 4, 16, 192), dtype=torch.bfloat16)
+    k = x.new_zeros((9 * 4096, 385))
+    trial.probe_rounding(x, k[:-1])
+    assert not x.count_nonzero() and not k[:, 384].count_nonzero()
+    trial.probe_rounding(x, k)
+    assert x.count_nonzero() == 1 and x[0, 2, 0, 0] == 1
+    lane = k[:, 384].view(9, 4096)
+    assert lane[0, :2].tolist() == [-1160, -1240]
+    assert lane[8, :4].tolist() == [-187, -143, -186, -2048]
+    assert lane[0, 1024:1027].tolist() == [-87, -138, -186]
+    assert lane[0, 2048] == 0 and (lane != -2048).sum() == 39
+
+
 @pytest.mark.skipif(not B300, reason="requires B300")
-@pytest.mark.parametrize("q,n", [(512, 32008), (512, 32007), (512, 32006), (294, 32001), (305, 32015), (336, 32004)])
+@pytest.mark.parametrize(
+    "q,n", [(512, 32008), (512, 32007), (512, 32006), (294, 32001), (305, 32015), (336, 32004), (128, 40961)]
+)
 def test_ordered_recompute_matches_native(growth, q, n):
     import mimo_global_max as trial
 

@@ -173,6 +173,29 @@ def check_ordered(x, k, v, *, stress=False):
     return expected
 
 
+def probe_rounding(x, k):
+    if len(k) >= 9 * 4096:
+        # Head 32 starts on logical phase zero. The four leading keys of each tile
+        # share lane zero, so a rounding difference can grow across all nine visits.
+        x[0, 2, 0, 0] = 1
+        k[:, 384] = -2048
+        k[: 9 * 4096, 384].view(9, 4096)[:, :4] = k.new_tensor(
+            [
+                [-1160, -1240, -1296, -1120],
+                [-1072, -1080, -1104, -1040],
+                [-1008, -992, -952, -916],
+                [-872, -824, -800, -764],
+                [-744, -704, -660, -612],
+                [-572, -604, -548, -506],
+                [-476, -428, -390, -360],
+                [-314, -286, -264, -220],
+                [-187, -143, -186, -2048],
+            ]
+        )
+        k[1024:1027, 384] = k.new_tensor([-87, -138, -186])
+        k[2048, 384] = 0
+
+
 def layer(q, n, *, stream=False):
     verify = check_ordered if stream else check
     candidate = ordered if stream else attend
@@ -196,6 +219,7 @@ def layer(q, n, *, stream=False):
         x[2, 1, 0, 0] = 1
         k[:, 192] = -1216
         k[0, 192] = 0
+        probe_rounding(x, k)
     k[-1] = torch.nan
     stress = check_ordered(x, k, v, stress=True) if stream else check(x, k, v)
     assert torch.isfinite(stress[:-1]).all()

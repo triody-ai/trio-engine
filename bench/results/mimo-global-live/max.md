@@ -119,6 +119,23 @@ against A, including the specialization without diagnostic loads. H reads
 A's probability matrix for the diagnostic and reports counts per output
 block. It does not allocate another score matrix. The stress gate covers
 a late NaN, cancellation, and a BF16 subnormal. A mismatch stops timing.
+
+For K ≥ 36,864, head 32 at query zero tests rounding in the denominator.
+Its first 35 values on logical lane zero span nine 4,096-key tiles. The
+first two products make a small difference possible between adding a
+rounded exponential and fusing its final multiplication with the addition.
+Three more keys put the reciprocal close to a BF16 midpoint. The maximum
+score is zero at key 2,048. The probe uses the normal A/H comparisons,
+including the probability check, and leaves the timed inputs unchanged.
+
+A CPU simulation using `exp2f` produced denominator bits `0x3f804021`
+with fused addition and `0x3f804020` with separate rounding. The BF16
+probabilities differed by one representable step. A one-ULP perturbation
+of the exponential can remove that difference. The GPU uses MUFU.EX2,
+so the test takes A as its reference and requires no particular CPU
+bit pattern. Run the smaller B300 case with
+`pytest tests/kernels/test_mimo_global_prefill.py -k 'ordered_recompute and 40961'`.
+
 The session checks native MiMo with compact KV, all 126 replacements,
 the nine Q89 bypasses and the 39 distributions and greedy choices. Seeds,
 timing and peak conventions match F above. The session runs after the
