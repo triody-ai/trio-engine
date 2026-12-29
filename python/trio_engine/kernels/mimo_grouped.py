@@ -439,7 +439,9 @@ def _pack_scales(Gate, Up, Out, Parts, SS: tl.constexpr):
 
 def direct(x, ids, mix, weights, *, paired=False):
     """SM103. One or two FP32 dot products per gate and up row, then an unsplit down."""
-    if paired or len(x) > 512:
+    # A paired frame must keep the 512-row split. Only whole fold4 previews
+    # have been verified with the packed 64-row tiles beyond that split.
+    if paired or (len(x) > 512 and not (len(x) in (747, 748) and os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "fold4")):
         return _direct_wide(x, ids, mix, weights, paired=paired)
 
     x = x.contiguous()

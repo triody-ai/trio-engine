@@ -170,12 +170,13 @@ def test_wide_linear_keeps_both_projection_shapes(n):
 
 @pytest.mark.skipif(not B300, reason="requires B300")
 @torch.inference_mode()
-def test_wide_grouped_preserves_old_reductions():
+def test_wide_grouped_preserves_old_reductions(monkeypatch):
     from trio_engine.kernels import mimo_grouped
 
     dev = torch.device("cuda")
     if not mimo_grouped.supported(dev, wide=True):
         pytest.skip("unrecognized cuBLAS reduction")
+    monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", "fold4")
     torch.manual_seed(32)
     views = mimo._expert_views(bank(256, 4096, 2048, dev), NAME, 256, 4096, 2048)
     before = torch.cuda.get_rng_state(dev)
@@ -199,6 +200,7 @@ def test_grouped_wide_tiles_match_original_groups(monkeypatch):
 
     if not mimo_grouped.supported(torch.device("cuda"), wide=True):
         pytest.skip("unrecognized cuBLAS reduction")
+    monkeypatch.delenv("TRIO_MIMO_ONLINE_PREFILL", raising=False)
     torch.manual_seed(933)
     views = mimo._expert_views(bank(256, 4096, 2048, "cuda"), NAME, 256, 4096, 2048)
     project = mimo_grouped._project_wide
@@ -212,7 +214,7 @@ def test_grouped_wide_tiles_match_original_groups(monkeypatch):
 
             return launch
 
-    for q in (512, 513, 514, 747, 748, 1024):
+    for q in (512, 513, 514, 746, 747, 748, 749, 1024):
         x = torch.randn((q, 4096), device="cuda", dtype=torch.bfloat16)
         mix = torch.rand(q, 8, device="cuda")
         # Maximum legal run and nonuniform remainders on high-offset experts.
@@ -227,3 +229,10 @@ def test_grouped_wide_tiles_match_original_groups(monkeypatch):
             expected = mimo_grouped._direct_wide(x, ids, mix, views, paired=False)
         assert flags == [q >= 514, False, q >= 514]
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+        with monkeypatch.context() as patch:
+            patch.setenv("TRIO_MIMO_ONLINE_PREFILL", "fold4")
+            patch.setattr(mimo_grouped, "_project_wide", Unmerged())
+            flags.clear()
+            online = mimo_grouped.direct(x, ids, mix, views)
+        assert bool(flags) == (q > 512 and q not in (747, 748))
+        assert torch.equal(online.view(torch.uint8), expected.view(torch.uint8))
