@@ -116,6 +116,14 @@ def _use_global_prefill(spec, q, width, sink):
 
 def _attend(q, kv, spec, mask, sink, *, bounded=False):
     """Broadcast each KV head over its own query group. The sink is a logit with value zero."""
+    if bounded and not spec.window and mask is not None and 512 < len(q) <= 1024:
+        # An entire preview shares one set of projections and one KV gather.
+        # Tile just the scores. Trimming the first KV suffix keeps the same
+        # causal origin and BF16 contraction shapes as two scheduler steps.
+        cut = len(kv) - len(q) + 512
+        first = _attend(q[:512], kv[:cut], spec, mask[:512, :cut], sink, bounded=True)
+        tail = _attend(q[512:], kv, spec, mask[512:], sink, bounded=True)
+        return torch.cat((first, tail))
     groups, dim = spec.groups, spec.dim
     k, v = kv.split((groups * dim, groups * spec.value_dim), dim=-1)
     q = q.view(len(q), groups, spec.heads // groups, dim)
@@ -354,7 +362,7 @@ def _mlp(x, weights, name, c, table, decoder=None, *, prefill=None):
     if decoder is not None and len(x) == 1:
         decode, matrices = decoder
         return decode(x, ids, mix, matrices)
-    if prefill is not None and 2 <= len(x) <= 512:
+    if prefill is not None and 2 <= len(x) <= 1024:
         project, matrices = prefill
         return project(x, ids, mix, matrices)
     # Project all rows of each active expert together, without one-hot masks.

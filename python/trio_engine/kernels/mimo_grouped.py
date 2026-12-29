@@ -39,15 +39,16 @@ def supported(device):
     generator = torch.Generator(device=device).manual_seed(718)
     checks = []
     for k, n in ((2048, 4096), (4096, 2048)):
-        x = torch.randn(512, k, dtype=torch.bfloat16, device=device, generator=generator)
+        x = torch.randn(1024, k, dtype=torch.bfloat16, device=device, generator=generator)
         w = torch.randn(n, k, dtype=torch.bfloat16, device=device, generator=generator)
-        full = torch.nn.functional.linear(x, w)
+        # The established 512-row contraction is the full-K reference.
+        full = torch.cat([torch.nn.functional.linear(panel, w) for panel in x.split(512)])
         if k == 4096:
-            a = x.view(512, 2, -1).transpose(0, 1)
+            a = x[:512].view(512, 2, -1).transpose(0, 1)
             b = w.view(n, 2, -1).permute(1, 2, 0)
             halves = torch.bmm(a, b, out_dtype=torch.float32)
             half = (halves[0] + halves[1]).to(x.dtype)
-        for m in range(1, 513):
+        for m in range(1, 1025):
             split = m <= 8 or m in (16, 64) or 32 <= m <= 40 or 49 <= m <= 56
             expected = half if k == 4096 and split else full
             checks.append((torch.nn.functional.linear(x[:m], w) == expected[:m]).all())
@@ -210,8 +211,10 @@ def _align_prefill(ids, block):
 
 
 def warm_routes(device):
-    # No weights, random state or KV. Compile only the two routing kernels.
-    _align_prefill(torch.zeros((512, 8), dtype=torch.int64, device=device), 32)
+    # No weights, random state or KV. Warm both histogram capacities and the shared scatter.
+    ids = torch.zeros((1024, 8), dtype=torch.int64, device=device)
+    _align_prefill(ids[:512], 32)
+    _align_prefill(ids, 32)
 
 
 def direct(x, ids, mix, weights):

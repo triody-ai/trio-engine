@@ -523,3 +523,16 @@ def test_k8_stats_match_native(growth):
     run("A")
     run("K")
     run("P")
+
+
+@pytest.mark.parametrize("q", [513, 747, 748, 1024])
+def test_bounded_preview_tiles_only_scores(q):
+    # Nontrivial cached prefix and odd K, small enough to exercise every row on CPU.
+    s = SimpleNamespace(dim=4, groups=1, heads=1, value_dim=2, window=0)
+    n = q + 27
+    x = torch.randn((q, 1, 4))
+    kv = torch.randn((n, 6))
+    mask = torch.arange(n)[None, :] > torch.arange(n - q, n)[:, None]
+    actual = mimo._attend(x, kv, s, mask, None, bounded=True)
+    expected = mimo._attend(x, kv, s, mask, None)
+    torch.testing.assert_close(actual, expected)

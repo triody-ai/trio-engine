@@ -46,12 +46,12 @@ def test_prefill_dispatch():
         return x
 
     table = mimo._table("cpu")
-    for n in (1, 2, 160, 512, 513):
+    for n in (1, 2, 160, 512, 513, 747, 748, 1024, 1025):
         params = torch.randn(n, 64), w, NAME, c, table
         y = mimo._mlp(*params, prefill=(check, None))
-        if n in (1, 513):
+        if n in (1, 1025):
             assert torch.equal(y, mimo._mlp(*params))
-    assert seen == [2, 160, 512]
+    assert seen == [2, 160, 512, 513, 747, 748, 1024]
 
 
 @pytest.mark.skipif(not B300, reason="SM103")
@@ -93,7 +93,7 @@ def test_prefill_exact(monkeypatch):
     fallback = mimo._prefill_layers(c, dev, torch.bfloat16, w)[0]
     assert fallback[0] is mimo_prefill.prefill
     assert warmed == ([dev] if fast[0] is mimo_grouped.direct else [])
-    for n in (1, 2, 3, 32, 53, 127, 160, 512, 213, 235, 236, 17, 160):
+    for n in (1, 2, 3, 32, 53, 127, 160, 512, 213, 235, 236, 513, 747, 748, 17, 160, 1024):
         if n == 17:
             # Force the final experts to span offsets beyond 2 GiB.
             bias[-8:] = 10
