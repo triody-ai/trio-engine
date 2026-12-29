@@ -45,12 +45,12 @@ engine speedup.
 
 ## Measure inference
 
-The clean branch currently lacks the native multimodal worker
-([#83](https://github.com/triody-ai/trio-engine/issues/83)). The following
-command requires Trio's NativeExecutor, Encoders and the projection probe.
-It fails closed when they are absent. Use the environment for that native
-revision, including a compatible tokenizer with encode and offsets support
-(tested API with tokenizers 0.22.2).
+Install the [native MiMo service](../../docs/cookbook/mimo-flash.md) dependencies.
+The replay uses the same encoder, native executor and 512-token batches.
+One opaque session identity is valid for one replay. Each cut submits its
+entire recorded prompt. A mismatch with the previous prompt and generated
+IDs rebuilds the stream. This measures potential retained-session reuse.
+Anonymous chat requests start a new stream for every call.
 
 ```sh
 python bench/harness_replay/replay.py "$TACO_TRACE" --native "$CHECKPOINT" --context 32768

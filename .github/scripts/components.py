@@ -150,10 +150,15 @@ COMPONENTS = (
     ),
     Component(
         "mimo",
-        "the retained multimodal server and its optional packed executor",
-        modules("mimo"),
-        ("models", "serving"),
-        ("tests/serving/test_mimo.py", "tests/models/test_mimo_executor.py", "tests/models/test_mimo_native.py"),
+        "the retained multimodal server and its native executor",
+        modules("mimo", "mimo_live"),
+        ("structures", "engine", "models", "serving"),
+        (
+            "tests/serving/test_mimo.py",
+            "tests/models/test_mimo_executor.py",
+            "tests/models/test_mimo_native.py",
+            "tests/models/test_mimo_vision.py",
+        ),
     ),
     Component(
         "cli",

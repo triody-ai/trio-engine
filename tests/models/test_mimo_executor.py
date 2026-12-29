@@ -1,0 +1,160 @@
+"""Exercise the native live worker on real hybrid pages and a tiny packed checkpoint."""
+
+import asyncio
+import json
+
+import pytest
+import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+
+from support.mimo import checkpoint, run
+from trio_engine.mimo import build
+from trio_engine.mimo_live import NativeExecutor
+
+
+@pytest.fixture
+def worker(tmp_path):
+    config, weights = checkpoint(tmp_path, packed=True)
+    config.update(image_token_id=50, audio_token_id=51)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    tokenizer = Tokenizer(WordLevel({str(i): i for i in range(config["vocab_size"])}))
+
+    def encode(kind, value):
+        return weights["model.embed_tokens.weight"][value]
+
+    executor = NativeExecutor(
+        tmp_path,
+        tokenizer,
+        encode,
+        context=256,
+        memory=32 << 20,
+        sessions=1,
+        batch=4,
+        device="cpu",
+        dtype=torch.float32,
+        eos=(),
+    )
+    try:
+        yield executor
+    finally:
+        executor.shutdown()
+
+
+def test_retained_exact_prefix_and_media_identity(worker, tmp_path):
+    async def reply(name, prefix, key, image, owner):
+        stream = worker.generate(
+            prefix,
+            {"image": [image], "audio": [[8, 9]]},
+            {"image": [key], "audio": ["voice"]},
+            limit=2,
+            request_id=name,
+            owner=owner,
+        )
+        return [int(text) async for text, _ in stream]
+
+    async def exercise():
+        prompt = [3, 50, 51, 7]
+        history = [3, 19, 20, 8, 9, 7]
+        first = await reply("start", prompt, "a", [19, 20], "alice")
+        assert first == run(tmp_path, 4, [history])[0][:2]
+        assert worker.model.compact_kv
+        assert worker.stats["start"]["encoded_positions"] == 4
+        assert worker.stats["start"]["cached_tokens"] == 0
+        sid = worker.sid
+        prompt += first + [10, 11]
+        history += first + [10, 11]
+        second = await reply("append", prompt, "a", [19, 20], "alice")
+        assert second == run(tmp_path, 4, [history])[0][:2]
+        assert worker.sid == sid
+        assert worker.stats["append"]["cached_tokens"] == 7
+        assert worker.stats["append"]["encoded_positions"] == 0
+        # Same identity but a changed attachment invalidates all KV.
+        prompt += second + [12]
+        await reply("replace", prompt, "b", [18, 19], "alice")
+        assert worker.sid != sid
+        assert worker.stats["replace"]["cached_tokens"] == 0
+        assert worker.stats["replace"]["encoded_positions"] == 2
+        assert await reply("other", prompt, "a", [19, 20], "bob")
+        assert worker.stats["other"]["encoded_positions"] == 4
+        assert worker.stats["other"]["cached_tokens"] == 0
+        await worker.release("alice")
+        assert worker.sid is not None
+        await worker.release("bob")
+        assert worker.sid is None and not worker.engine.callbacks
+        await reply("anonymous", prompt, "a", [19, 20], None)
+        assert worker.sid is None and not worker.model.media
+
+    asyncio.run(exercise())
+
+
+def test_silent_and_cancel_leave_no_unpublished_token(worker):
+    async def exercise():
+        silent = worker.generate([1, 3, 4], {}, {}, limit=1, request_id="silent", owner="a", prefill_only=True)
+        assert [step async for step in silent] == []
+        assert worker.stats["silent"]["generated_tokens"] == 0
+        stream = worker.generate([1, 3, 4, 2], {}, {}, limit=3, request_id="reply", owner="a")
+        await anext(stream)
+        await stream.aclose()
+        assert worker.stats["reply"]["cached_tokens"] == 3
+        assert worker.stats["reply"]["finish_reason"] == "abort"
+        assert worker.sid is None and not worker.engine.callbacks
+        worker.eos = tuple(range(53))
+        new = worker.generate([1, 3, 4, 2], {}, {}, limit=1, request_id="new", owner="a")
+        assert [step async for step in new] == [("", 1)]
+        assert worker.stats["new"]["cached_tokens"] == 0
+        assert worker.stats["new"]["finish_reason"] == "stop"
+        with pytest.raises(ValueError, match="placeholder"):
+            await anext(worker.generate([50], {}, {}, limit=1, request_id="bad", owner="a"))
+        assert worker.sid is None and not worker.engine.callbacks
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("pending", [0, 1])
+def test_oversized_media_preserves_batch_shapes(worker, pending):
+    async def exercise():
+        # Lower the staging limit to two batches. Cut through an image,
+        # including the first physical position of a pending sample.
+        def generate(name):
+            return worker.generate(
+                prefix + [3, 50, 8, 51, 9],
+                {"image": [[19] * 17], "audio": [[12] * 6]},
+                {"image": ["screen"], "audio": ["clip"]},
+                limit=2,
+                request_id=name,
+                owner=name,
+            )
+
+        actual = []
+        step = worker.model.step
+
+        def record(steps):
+            actual.extend((s.start, len(s.tokens), len(s.embeds)) for s in steps)
+            return step(steps)
+
+        worker.model.step = record
+        for name, size in [("control", 256), ("split", 8)]:
+            worker.buffer = size
+            prefix = [3, 4]
+            if pending:
+                stream = worker.generate(prefix, {}, {}, limit=1, request_id="initial", owner=name)
+                prefix.extend([int(text) async for text, _ in stream])
+            actual.clear()
+            output = [text async for text, _ in generate(name)]
+            if name == "control":
+                expected = actual.copy(), output
+            else:
+                assert (actual, output) == expected
+
+    asyncio.run(exercise())
+
+
+def test_no_external_executor(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIO_MIMO_EXECUTOR", "external")
+    with pytest.raises(ValueError, match="native"):
+        build(tmp_path)
+    monkeypatch.delenv("TRIO_MIMO_EXECUTOR")
+    for kwargs in ({"tp": 2}, {"sessions": 2}):
+        with pytest.raises(ValueError, match="one live"):
+            build(tmp_path, **kwargs)

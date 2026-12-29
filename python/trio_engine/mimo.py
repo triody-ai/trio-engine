@@ -670,7 +670,7 @@ def build(
     async def lifespan(app):
         import torch
 
-        from .models.mimo_live import NativeExecutor
+        from .mimo_live import NativeExecutor
         from .models.mimo_media import Encoders
 
         dtype = torch.float32 if torch.device(device).type == "cpu" else torch.bfloat16

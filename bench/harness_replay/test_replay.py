@@ -98,7 +98,7 @@ def test_bad_trace(tmp_path, fault):
 
 
 def test_no_external_worker(monkeypatch):
-    monkeypatch.setitem(sys.modules, "trio_engine.models.mimo_live", None)
+    monkeypatch.setitem(sys.modules, "trio_engine.mimo_live", None)
     with pytest.raises(SystemExit, match="Native Trio MiMo worker unavailable"):
         native(Path("/missing"), 8192)
 
@@ -122,16 +122,16 @@ class CPUStub:
 
     def __init__(self):
         self.stats = {}
-        self.model = SimpleNamespace(c={"vocab_size": 256})
+        self.model = SimpleNamespace(c={"vocab_size": 256}, tpp=4)
         self.tokenizer = self
         self.inputs = []
 
     def encode(self, text, add_special_tokens):
         return SimpleNamespace(ids=list(text.encode("ascii")), offsets=[(i, i + 1) for i in range(len(text))])
 
-    async def generate(self, text, media, keys, *, limit, request_id, probe):
+    async def generate(self, text, media, keys, *, limit, request_id, owner):
         self.inputs.append(text)
-        probe.advance(self.encode(text, False).ids, 4)
+        self.tokens = self.encode(text, False).ids + [1, 2]
         self.stats[request_id] = dict(
             prompt_tokens=len(text),
             cached_tokens=4 if request_id == "3" else 0,

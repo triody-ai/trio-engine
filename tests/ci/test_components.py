@@ -96,10 +96,18 @@ def test_a_program_of_its_own_that_imports_trio_is_told(tmp_path):
     assert found.startswith("playground/app.py:2: imports trio_engine")
 
 
+# Direct consumers of models and structures have their own fixed coverage.
+MIMO_TESTS = {
+    "tests/models/test_mimo_executor.py",
+    "tests/models/test_mimo_native.py",
+    "tests/models/test_mimo_vision.py",
+}
+
+
 def test_a_change_to_a_model_runs_the_tests_named_for_it():
     chosen = components.select(["python/trio_engine/models/moshi.py"])
     assert chosen.touched == ("models",)
-    assert [test for test in chosen.tests if test.startswith("tests/models/")] == ["tests/models/test_moshi.py"]
+    assert {t for t in chosen.tests if t.startswith("tests/models/")} == MIMO_TESTS | {"tests/models/test_moshi.py"}
     assert not chosen.run and not chosen.whole
     inside = components.select(["python/trio_engine/models/h3/decoder.py"]).tests
     assert "tests/models/test_h3_split.py" in inside and "tests/models/test_moshi.py" not in inside
@@ -112,7 +120,8 @@ def test_a_change_under_every_model_runs_one_of_each_way_however_many_models_the
         "python/trio_engine/models/loader.py",
     ):
         models = {test for test in components.select([path]).tests if test.startswith("tests/models/")}
-        assert models == set(components.WAYS), path
+        service = set() if "/kernels/" in path else MIMO_TESTS
+        assert models == set(components.WAYS) | service, path
 
 
 def test_a_change_to_the_scheduler_runs_cargo_and_what_stands_on_the_binding():

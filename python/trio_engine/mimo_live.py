@@ -13,11 +13,11 @@ from time import perf_counter
 import torch
 from tokenizers.decoders import DecodeStream
 
-from .. import pipeline, recipe
-from ..engine import Engine, chunk_for
-from ..stepper import Manifest, Stepper
-from .mimo_input import ANSWER, AUDIO, END, IMAGE, media_limits, projection
-from .mimo_native import MiMo
+from . import pipeline, recipe
+from .engine import Engine, chunk_for
+from .models.mimo_input import ANSWER, AUDIO, END, IMAGE, media_limits, projection
+from .models.mimo_native import MiMo
+from .stepper import Manifest, Stepper
 
 log = logging.getLogger(__name__)
 

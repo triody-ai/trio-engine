@@ -121,31 +121,34 @@ def native(path, context):
     # Never call the generic service builder. Some revisions select an external executor there.
     try:
         from tokenizers import Tokenizer
-        from trio_engine.models.mimo_live import NativeExecutor
+
+        from trio_engine.mimo_live import NativeExecutor
         from trio_engine.models.mimo_media import Encoders
     except ImportError as exc:
         raise SystemExit(f"Native Trio MiMo worker unavailable (#83): {exc}") from exc
     tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
     encoder = Encoders(path)
-    worker = NativeExecutor(path, tokenizer, encoder, context=context, memory=0.9, sessions=1, batch=min(4096, context))
+    worker = NativeExecutor(path, tokenizer, encoder, context=context, memory=0.8, sessions=1, batch=min(512, context))
     if worker.backend != "native" or worker.model.encode is not encoder:
         worker.shutdown()
         raise SystemExit("Expected native Trio model and media encoder")
     return worker
 
 
-async def generate(worker, prompt, parts, cut, previous):
+async def generate(worker, prompt, parts, cut, previous, owner):
     probe = Projection()
     key = str(cut["cut"])
     started = time.perf_counter()
     chunks = []
     async for value, _ in worker.generate(
-        prompt.text, *prompt.inputs(), limit=cut["limit"], request_id=key, probe=probe
+        prompt.text, *prompt.inputs(), limit=cut["limit"], request_id=key, owner=owner
     ):
         chunks.append(value)
     elapsed = (time.perf_counter() - started) * 1000
     metrics = worker.stats[key].copy()
     total, cached = metrics["prompt_tokens"], metrics["cached_tokens"]
+    # The resident stream also holds sampled IDs. Compare prompts alone.
+    probe.advance(worker.tokens[:total], worker.model.tpp)
     if metrics["finish_reason"] not in ("stop", "length"):
         raise ValueError("incomplete generation")
     if not 0 <= cached < total == len(probe.tokens) or not metrics["generated_tokens"]:
@@ -181,6 +184,7 @@ async def replay(path, worker=None):
     duration = trace["cuts"][-1]["at_ms"] / 1000
     if duration > 0:
         result.update(scripted_events_hz=len(events) / duration, scripted_cuts_hz=len(trace["cuts"]) / duration)
+    owner = object()
     previous = []
     origin = time.perf_counter()
     for cut in trace["cuts"]:
@@ -198,7 +202,7 @@ async def replay(path, worker=None):
             due = origin + cut["at_ms"] / 1000
             await asyncio.sleep(max(0, due - time.perf_counter()))
             row["late_ms"] = (time.perf_counter() - due) * 1000
-            metrics, previous = await generate(worker, prompt, parts, cut, previous)
+            metrics, previous = await generate(worker, prompt, parts, cut, previous, owner)
             row.update(metrics)
         result["cuts"].append(row)
     if worker is not None:
