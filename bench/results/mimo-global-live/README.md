@@ -38,13 +38,78 @@ each group of eight terms to sixteen in registers after accounting for
 the leading `K % 32` inputs. This avoids materializing a second matrix
 of up to 64 GiB. Missing Triton leaves the odd PV step on PyTorch.
 
-This path targets SM103, torch 2.14.0+cu130, 64 BF16 heads, 192 key channels,
-128 to 512 query positions, and 16,384 to 524,288 keys. Other cases,
-sliding windows, sinks, stream capture, and TRIO_REFERENCE_KERNELS use the
-original operator. The CUDA wheel supplies the optional NVRTC bindings.
-The loader uses a private PyTorch API, so the version check is intentional.
-An unavailable compiler or module loader leaves the scores untouched and
-uses the original PyTorch path. A launch error propagates to the caller.
+## Dispatch and fallback
+
+This path serves single-device native MiMo inference with a causal suffix
+from `_rows`. The CUDA kernel reconstructs that suffix from its lengths.
+It cannot represent arbitrary user-supplied attention masks.
+
+| Condition | Dispatch |
+|---|---|
+| B300 SM103, PyTorch `2.14.0+cu130`, BF16, 64 query heads, 4 KV groups, 192 key and 128 value channels | Eligible hardware and layout |
+| Global causal mask, no sink, 128–512 queries, 16,384–524,288 keys inclusive | NVRTC normalization and output-order optimization |
+| 160 or 512 queries, at least 32,000 keys, key count not divisible by 8 | Additional QK alignment and PV layout handling |
+| Odd key count in the previous row, V stride `(1280, 1)`, Triton import succeeds | In-register PV expansion |
+| No Triton import or a different V stride | PyTorch PV contraction |
+| Other device, version, dtype or shape, sliding window, sink, no mask or nonempty `TRIO_REFERENCE_KERNELS` | Original native attention |
+| CUDA stream capture, missing NVRTC or private PyTorch loader, failed NVRTC compilation, unaligned score pointer | Original native attention |
+
+The CUDA 13.0 wheel supplies the optional NVRTC bindings. A private
+PyTorch API loads the compiled module, so the exact version check is
+intentional. The first call may compile CUDA or Triton code. Launch errors
+propagate. The original native PyTorch path still requires enough memory
+for its intermediates. This PR alone does not provide compact KV capacity.
+
+## Revisions and integration
+
+The [packed comparison](packed.jsonl) used Python 3.12 on one B300 SXM6
+AC with the PyTorch CUDA 13.0 build above. The base was `41ea997` on
+`mimo-flash-duplex`. The combined worker used the following native paths.
+
+| Source | Revision | Role |
+|---|---|---|
+| [#86](https://github.com/triody-ai/trio-engine/pull/86) | `e449d46` | Single-token decode |
+| [#88](https://github.com/triody-ai/trio-engine/pull/88) | `3d3381d` | Four-position compact pages and bounded softmax fallback |
+| [#89](https://github.com/triody-ai/trio-engine/pull/89) | `193f8d3` | Grouped experts |
+| [#90](https://github.com/triody-ai/trio-engine/pull/90) | `5cbc16a` vs `a44cb53` | Global prefill before and after packed conversion |
+
+Both #86 and #88 conflict with #90 in `models/mimo_native.py` when
+merged from this base. Write #88's compact KV slots before gathering
+the live prefix. Keep both keyword arguments on the combined
+`_attend(..., *, bounded=False, pv=None)`. Dispatch global prefill
+after splitting KV and reshaping Q. On fallback preserve #88's bounded
+normalization above 2³¹ scores. Keep #86's optional PV callback after
+the fallback, with the original einsum last. Preserve local attention
+and single-token decode. The combined timing uses this resolved layout.
+
+Restore the same resident history before each comparison. With seed 831,
+append 512 and 160 positions and then ten teacher-forced tokens. The
+full-window case ends at 524,288 positions with 524,118 and 524,278 keys
+during prefill. Check 18 global prefill calls, 94 grouped expert calls and
+470 decode graph replays. Compare each output byte at all 12 positions.
+The synthetic decoder omits checkpoint loading, vision, audio, networks,
+client input and task quality.
+
+## Remaining cost
+
+In [a separate CUDA-event profile](packed-profile.jsonl) of `a44cb53` at
+capacity, the two appends took 740 ms. Across all nine global layers,
+QK took 106 ms, normalization 335 ms and PV 86 ms. Global attention
+including gather and other overhead took 611 ms. These spans are nested.
+
+For this materialized algorithm, nine layers process 202,886,148,096
+scores across both appends. Three BF16 reads and one write during
+normalization alone move 1.62 TB if each pass streams the whole matrix.
+At an assumed 8 TB/s, that would take 203 ms. Including score writes
+and probability reads in QK and PV raises the traffic estimate to 304 ms.
+These are estimates for this layout. They ignore cache effects, other
+tensors and the possibility of eliminating the score matrix.
+
+The [guarded reciprocal trial](guarded-screen.jsonl) retained all
+14,647,296 sampled logits in two warm pairs per length. At 90% the mean
+turn changed from 1,249 to 1,240 ms and at capacity from 1,119 to
+1,109 ms. The long-window gains were below 1%. Keep the original FP32
+division to avoid the extra midpoint handling and its rounding assumptions.
 
 ## Packed conversion
 
