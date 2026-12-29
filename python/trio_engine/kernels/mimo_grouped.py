@@ -238,6 +238,16 @@ def warm_routes(device, *, wide=False):
         _align_prefill(ids, 32)
 
 
+@torch.inference_mode()
+def warm_direct(device, weights, *, paired):
+    # The smallest whole frame with a multi-row tail exercises the wide
+    # histogram and both sides of the paired gate. No KV or RNG is used.
+    x = torch.zeros((514, 4096), dtype=torch.bfloat16, device=device)
+    ids = torch.arange(8, device=device).expand(len(x), -1)
+    mix = torch.full(ids.shape, 0.125, dtype=torch.float32, device=device)
+    direct(x, ids, mix, weights, paired=paired)
+
+
 def direct(x, ids, mix, weights, *, paired=False):
     """SM103. One or two FP32 dot products per gate and up row, then an unsplit down."""
     x = x.contiguous()

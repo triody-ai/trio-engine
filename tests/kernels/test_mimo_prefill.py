@@ -162,6 +162,10 @@ def test_wide_grouped_preserves_old_reductions():
         pytest.skip("unrecognized cuBLAS reduction")
     torch.manual_seed(32)
     views = mimo._expert_views(bank(256, 4096, 2048, dev), NAME, 256, 4096, 2048)
+    before = torch.cuda.get_rng_state(dev)
+    for paired in (False, True):
+        mimo_grouped.warm_direct(dev, views, paired=paired)
+    assert torch.equal(before, torch.cuda.get_rng_state(dev))
     for q in (514, 747, 748, 1024):
         x = torch.randn((q, 4096), device=dev, dtype=torch.bfloat16)
         ids = torch.randn(q, 256, device=dev).topk(8, sorted=False).indices

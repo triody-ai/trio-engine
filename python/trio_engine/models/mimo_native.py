@@ -532,7 +532,13 @@ class MiMo(Stepper):
                 pass
             else:
                 self.paired_prefill = all(fn is mimo_grouped.direct for fn, _ in self.prefillers.values())
-                if self.paired_prefill and os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "1":
+                online = os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "1"
+                if self.paired_prefill and self.manifest.max_num_batched_tokens == 1024:
+                    # One real layer compiles the projection shared by all 47
+                    # layers. Only warm the wide mode selected at bind.
+                    _, matrices = next(iter(self.prefillers.values()))
+                    mimo_grouped.warm_direct(b.device, matrices, paired=not online)
+                if self.paired_prefill and online:
                     from ..kernels.mimo_online import warm
 
                     warm(b.device)

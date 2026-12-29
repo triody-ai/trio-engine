@@ -216,8 +216,11 @@ def run_case(m, pages, state, tier, j, repeats, trace):
                 return trace.finish(work, tokens)
             return round(elapsed, 5), tokens[-1], torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
 
-    for b in (0, 1, 2):
-        forward(b, False)
+    # D is the mode selected at bind. Run it before the control can
+    # initialize any shared projection or paged-reader specialization.
+    for b in (2, 0, 1):
+        elapsed, _, _, _ = forward(b, False)
+        emit("warmup", tier=tier, j=j, arm="ABD"[b], step_ms=elapsed)
 
     def capture():
         return [t[slots].clone() for t in m.layers] + [r.clone() for r in rings]
@@ -301,7 +304,19 @@ def main():
     m = native.MiMo(".", 1024, dtype=torch.bfloat16, tokens_per_page=4, compact_kv=True)
     assert len(m.specs) == 48 and m.cfg.max_position >= bench.CAPACITY
     os.environ["TRIO_MIMO_ONLINE_PREFILL"] = "1"
-    pages, state = bench.allocate(m)
+    grouped_ms = []
+    original = mg.warm_direct
+
+    def timed(*a, **kw):
+        torch.cuda.synchronize()
+        begin = perf_counter()
+        original(*a, **kw)
+        torch.cuda.synchronize()
+        grouped_ms.append(1000 * (perf_counter() - begin))
+
+    with patch.object(mg, "warm_direct", timed):
+        pages, state = bench.allocate(m)
+    assert len(grouped_ms) == 1
     assert len(m.prefillers) == len(m.decoders) == len(m.expert_graphs) == 47
     assert all(fn is mg.direct for fn, weights in m.prefillers.values())
     for i in state:
@@ -313,6 +328,7 @@ def main():
         device=torch.cuda.get_device_name(),
         torch=torch.__version__,
         bind_s=perf_counter() - t0,
+        grouped_warm_ms=grouped_ms[0],
         layers=48,
         routes=47,
         global_layers=9,
