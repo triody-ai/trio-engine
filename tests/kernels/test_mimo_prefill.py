@@ -48,7 +48,7 @@ def test_prefill_dispatch():
     table = mimo._table("cpu")
     for n in (1, 2, 160, 512, 513):
         params = torch.randn(n, 64), w, NAME, c, table
-        y = mimo._mlp(*params, (check, None))
+        y = mimo._mlp(*params, prefill=(check, None))
         if n in (1, 513):
             assert torch.equal(y, mimo._mlp(*params))
     assert seen == [2, 160, 512]
@@ -90,10 +90,10 @@ def test_prefill_exact(monkeypatch):
             bias[-8:] = 10
         args = torch.randn((n, 4096), dtype=torch.bfloat16, device=dev), w, NAME, c, table
         ref = mimo._mlp(*args)
-        actual = mimo._mlp(*args, fast)
+        actual = mimo._mlp(*args, prefill=fast)
         assert torch.isfinite(ref).all() and torch.equal(actual.view(torch.uint8), ref.view(torch.uint8))
         if n == 17:
-            assert torch.equal(ref, mimo._mlp(*args, fallback))
+            assert torch.equal(ref, mimo._mlp(*args, prefill=fallback))
 
 
 @pytest.mark.skipif(not B300, reason="SM103")

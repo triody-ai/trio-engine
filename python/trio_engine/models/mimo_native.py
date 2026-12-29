@@ -276,7 +276,7 @@ def _prefill_layers(c, device, dtype, weights):
     return layers
 
 
-def _mlp(x, weights, name, c, table, prefill=None):
+def _mlp(x, weights, name, c, table, *, prefill=None):
     if name + "gate.weight" not in weights:
         return _swiglu(x, weights, name, table)
     top = c["num_experts_per_tok"]
@@ -420,7 +420,7 @@ class MiMo(Stepper):
             h = self.norm(x, w[name + "input_layernorm.weight"], eps)
             x = x + self._attention(h, slots, layer, spec, name + "self_attn.", rows[spec], angles[spec])
             h = self.norm(x, w[name + "post_attention_layernorm.weight"], eps)
-            x = x + _mlp(h, w, name + "mlp.", self.c, self.table, self.prefillers.get(i))
+            x = x + _mlp(h, w, name + "mlp.", self.c, self.table, prefill=self.prefillers.get(i))
         if not batch.sampling.rows:
             return None
         h = self.norm(x[batch.logits_idx], w["model.norm.weight"], eps)
