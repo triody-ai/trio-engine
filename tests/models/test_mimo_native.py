@@ -566,3 +566,84 @@ def test_live_request_budget_counts_the_sample_in_flight(tmp_path):
         engine.abort(sid)
         last = run(tmp_path, 64, [prompt + [first, 8, *more, 7, 5]])[0][0]
         assert [event.data[0] for event in events if event.kind == "output"] == [first, *more, last]
+
+
+@pytest.mark.parametrize(
+    "limit,tpp,chunk,buffer,pinned,minimum",
+    [
+        # Observed boundaries with the release layout, including partial KV and media pages.
+        (524288, 4, None, 1344, 0, 185251921920),
+        (195474, 2, 4 << 20, 1600, 6, 177519722496),
+        (77455, 8, 4 << 20, 160, 2, 174818590720),
+    ],
+)
+def test_compact_live_preflight(tmp_path, monkeypatch, limit, tpp, chunk, buffer, pinned, minimum):
+    config = release_config(tmp_path)
+
+    class Encoder(Stepper):
+        manifest = Manifest(name="encoder", stride=buffer, emit=config["hidden_size"] * 4)
+
+        def bind(self, b):
+            self.page = b.emit_class
+            if pinned:
+                b.arena.reserve(pinned * b.arena.chunk_bytes - 1)
+
+        def step(self, steps):
+            return [[(("pages", self.page, list(s.emit)), len(s.emit))] for s in steps]
+
+    class Count(MiMo):
+        def step(self, steps):
+            return [42 if s.sample else None for s in steps]
+
+    model = Count(tmp_path, dtype=torch.bfloat16, tokens_per_page=tpp, compact_kv=True)
+    weights = weight_bytes([(shape, dtype) for _, shape, dtype in _weights(config, model.specs, model.dtype)])
+
+    def reserve(path, arena, *args):
+        arena.reserve(weights)
+        return {}
+
+    monkeypatch.setattr("trio_engine.models.mimo_native._load", reserve)
+    graph = pipeline.llm("lm", "encoder", buffer=buffer)
+    chunk = chunk or chunk_for([model])
+
+    def turn(end, media_tail):
+        events = []
+        sid = engine.open(
+            graph,
+            {"lm": ("tokens", [])},
+            {"lm": {"max_new": 25, "eos": []}},
+            on_event=events.append,
+        )
+        media = [(("bytes", b"image"), buffer)]
+        history = [1] * (end - 7168 - buffer) + [-1] * buffer
+        engine.inject(sid, history, media, limit=end, request_max_new=0, prefill_only=True)
+        while engine.step():
+            pass
+        assert not events
+        tail = [2] * 7143
+        if media_tail:
+            tail[-buffer:] = [-1] * buffer
+        engine.inject(sid, tail, media if media_tail else [], limit=end, request_max_new=25)
+        while engine.step():
+            pass
+        assert [e.data[0] for e in events if e.kind == "output"] == [42] * 25
+        assert not any(e.kind == "failed" for e in events)
+        engine.abort(sid)
+
+    # Without the check the first layout emitted 10 of 25 tokens at 185225707520 bytes.
+    for memory in (minimum - 10 * chunk, minimum - 1, minimum):
+        with Engine(START, "meta", memory=memory, chunk_bytes=chunk, overlap=False) as engine:
+            engine.add(Encoder())
+            engine.add(model)
+            if memory < minimum:
+                with pytest.raises(MemoryError):
+                    model.check_live_capacity(engine, graph, limit=limit)
+                assert not engine.step()
+                model.check_live_capacity(engine, graph, limit=limit // 2)
+                turn(limit // 2, True)
+            else:
+                assert model.check_live_capacity(engine, graph, limit=limit) == minimum
+                turn(limit, False)
+                turn(limit, True)
+                with pytest.raises(ValueError):
+                    model.check_live_capacity(engine, graph, limit=limit)
