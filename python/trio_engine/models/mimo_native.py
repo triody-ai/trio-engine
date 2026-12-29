@@ -98,6 +98,14 @@ def _rows(batch, lengths, offsets, ppc, tpp, window, compact=False):
             yield slice(lo, hi), address, mask
 
 
+def _read_prefill(layer, address):
+    # The single-token reader handles arbitrary page tables and arena padding.
+    # Use it for a whole preview too, instead of three-index advanced indexing.
+    from ..kernels.mimo_decode import gather
+
+    return gather(layer, address)
+
+
 def _use_global_prefill(spec, q, width, sink, *, limit=512):
     # _rows supplies a causal suffix for every non-windowed sequence.
     return (
@@ -626,10 +634,13 @@ class MiMo(Stepper):
                 else:
                     result = [_attend(q, gather(layer, address), spec, None, sink)]
             else:
-                result = [
-                    _attend(q[span], layer[address], spec, mask, sink, bounded=self.compact_kv)
-                    for span, address, mask in rows
-                ]
+                result = []
+                for span, address, mask in rows:
+                    if self.decoders and self.compact_kv and 512 < len(q) <= 1024 and spec.kv == 1280:
+                        kv = _read_prefill(layer, address)
+                    else:
+                        kv = layer[address]
+                    result.append(_attend(q[span], kv, spec, mask, sink, bounded=self.compact_kv))
         return F.linear(torch.cat(result), self.weights[name + "o_proj.weight"])
 
     @torch.inference_mode()
@@ -650,13 +661,14 @@ class MiMo(Stepper):
             s: list(_rows(batch, lengths, offsets, self.ppc, self.tpp, s.window, self.compact_kv))
             for s in set(self.specs)
         }
-        if self.decoders and len(x) == 1:
+        if self.decoders and (len(x) == 1 or (self.compact_kv and 512 < len(x) <= 1024)):
             # _rows bounds the inner two indices with modulo. Validate the
             # chunk IDs once before handing the shared addresses to Triton.
             for spec, spans in rows.items():
                 if not spec.window and spec.kv == 1280:
-                    chunk = spans[0][1][0]
-                    torch._assert_async(((chunk >= 0) & (chunk < len(self.layers[0]))).all())
+                    for _, address, _ in spans:
+                        chunk = address[0]
+                        torch._assert_async(((chunk >= 0) & (chunk < len(self.layers[0]))).all())
         angles = {s: s.angles(batch.positions) for s in rows}
         eps = self.c["layernorm_epsilon"]
         layers = self._session_layers(steps) if self.compact_kv else self.layers
