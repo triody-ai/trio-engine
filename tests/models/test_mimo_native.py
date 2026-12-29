@@ -256,11 +256,11 @@ def test_incremental_media_pages_match_full_context(tmp_path, compact):
                 positions.extend(range(step.start, step.start + len(step.tokens)))
             return super().step(steps)
 
-    def open_turn():
+    def open_turn(eos=range(53)):
         return engine.open(
             pipeline.llm("lm", "encoder", buffer=64),
             {"lm": ("tokens", [])},
-            {"lm": {"max_new": 4, "eos": list(range(53)), "temperature": 0.0}},
+            {"lm": {"max_new": 4, "eos": list(eos), "temperature": 0.0}},
             on_event=records.append,
         )
 
@@ -296,6 +296,31 @@ def test_incremental_media_pages_match_full_context(tmp_path, compact):
         engine.abort(sid)
         expected = run(tmp_path, 64, [[3, 18, 23, 23, 7]])[0]
         assert [e.data[0] for e in records if e.kind == "output"] == expected[:1]
+
+        # The caller allows four tokens in total, split across two requests without a stop token.
+        records.clear()
+        positions.clear()
+        sid = open_turn(eos=[])
+        prompt = PROMPTS[0]
+        assert engine.start_live(sid, prompt, [], limit=17, prefix=0, request_max_new=1) == 0
+        while engine.step():
+            pass
+        first = run(tmp_path, 64, [prompt])[0][0]
+        assert [e.data[0] for e in records if e.kind == "output"] == [first]
+
+        tail = [-1, -1, 7]
+        # Reject both an excessive session allowance and a one-position context overrun before queuing media.
+        for limit, count in [(32, 4), (16, 3)]:
+            with pytest.raises(ValueError, match="live context exhausted"):
+                engine.inject(sid, tail, media, limit=limit, request_max_new=count)
+            assert not engine.step()
+        assert engine.inject(sid, tail, media, limit=17, request_max_new=3) == 1
+        while engine.step():
+            pass
+        expected = run(tmp_path, 64, [prompt + [first, 23, 23, 7]])[0][:3]
+        assert [e.data[0] for e in records if e.kind == "output"] == [first, *expected]
+        assert positions == list(range(16))
+        engine.abort(sid)
 
 
 def test_incompatible_expert_format_is_rejected(tmp_path):
