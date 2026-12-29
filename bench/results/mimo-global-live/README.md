@@ -14,7 +14,7 @@ BF16 attention output as the target, including rounding in intermediate steps.
 
 ## Current implementation
 
-Use one CUDA block with 1,024 threads per score row. Preserve the BF16
+Use one CUDA block with 256 threads per score row. Preserve the BF16
 rounding after scaling, then reproduce the large-row FP32 reduction order
 of [PyTorch 2.14.0](https://github.com/pytorch/pytorch/blob/v2.14.0/aten/src/ATen/native/cuda/SoftMax.cu).
 Compute visibility from the causal suffix. Write BF16 probabilities back
@@ -90,7 +90,7 @@ during prefill. Check 18 global prefill calls, 94 grouped expert calls and
 The synthetic decoder omits checkpoint loading, vision, audio, networks,
 client input and task quality.
 
-## Remaining cost
+## Cost before the thread-count change
 
 In [a separate CUDA-event profile](packed-profile.jsonl) of `a44cb53` at
 capacity, the two appends took 740 ms. Across all nine global layers,
@@ -110,6 +110,47 @@ The [guarded reciprocal trial](guarded-screen.jsonl) retained all
 turn changed from 1,249 to 1,240 ms and at capacity from 1,119 to
 1,109 ms. The long-window gains were below 1%. Keep the original FP32
 division to avoid the extra midpoint handling and its rounding assumptions.
+
+## Preserving the FP32 sum with fewer physical threads
+
+One CUDA block handles one row. Each of 256 threads tracks four FP32
+sums. For thread t, sum u visits the same values, in the same order, as
+logical lane t + 256u of the 1,024-thread PyTorch reduction. The first
+partial load remains 1,024 lanes wide. The main loop still covers 4,096
+columns per step. The last partial loop advances by 1,024 positions.
+The warp tree uses distances 16, 8, 4, 2 and 1. Lane zero stores each
+partial sum at its original warp index. A second warp reduction in the
+same order combines all 32 partial sums. This exposes independent additions
+while keeping rounding and division unchanged.
+
+The maximum and probability writeback use 256 physical threads. For
+unaligned rows the initial scalar segment spans 256 positions. The
+vector loop starts after that segment, so it cannot write the preceding
+row. The causal mask loop covers up to 511 positions in two iterations.
+This change retains three reads and one write per score in the normalization
+step. It optimizes latency hiding and cache behavior without reducing
+the size of the materialized score matrix.
+
+The [B300 comparison](lanes.jsonl) used the same `a44cb53` global
+attention control and native model in both arms, changing only
+normalization in the candidate. Decode used #86 `2f2538d`. Compact
+KV and grouped prefill used #88 `3d3381d` and #89 `193f8d3`.
+Each length had one excluded warm-up and five alternating pairs.
+The table reports median milliseconds and percent reductions. All
+36,618,240 sampled logits matched byte for byte across 240 positions.
+
+| Positions | Prior prefill | New prefill | Reduction | Prior turn | New turn | Reduction |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32,499 | 182.41 | 176.50 | 3.2% | 449.22 | 442.80 | 1.4% |
+| 163,840 | 311.46 | 307.29 | 1.3% | 585.16 | 580.33 | 0.8% |
+| 471,859 | 892.23 | 870.32 | 2.5% | 1,213.19 | 1,190.69 | 1.9% |
+| 524,288 | 744.50 | 718.01 | 3.6% | 1,082.72 | 1,056.40 | 2.4% |
+
+In the separate CUDA-event profile, normalization took 276 ms at 90%
+and 305 ms at capacity across both chunks. All 31 combined kernel tests
+and all 98 random and cancellation-sensitive PV checks passed. These
+measurements use a resident prefix and synthetic weights. The earlier
+layout measurements below refer to the 1,024-thread implementation.
 
 ## Packed conversion
 

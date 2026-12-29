@@ -14,17 +14,17 @@ __device__ B narrow(float x) {
 }
 __device__ float scaled(B x) { return widen(narrow(widen(x) * 0.07216878364870322f)); }
 
-template<bool add> __device__ float reduce(float a) {
-    __shared__ float partial[32];
+__device__ float row_max(float a) {
+    __shared__ float partial[8];
     for (int pass = 0; pass < 2; ++pass) {
         #pragma unroll
         for (int i = 16; i; i >>= 1) {
             float b = __shfl_down_sync(0xffffffff, a, i);
-            a = add ? a + b : fmaxf(a, b);
+            a = fmaxf(a, b);
         }
         if (!(threadIdx.x & 31)) partial[threadIdx.x >> 5] = a;
         __syncthreads();
-        a = partial[threadIdx.x & 31];
+        a = (threadIdx.x & 31) < 8 ? partial[threadIdx.x & 31] : -__int_as_float(0x7f800000);
         __syncthreads();
     }
     return partial[0];
@@ -45,7 +45,7 @@ __device__ Four scale4(Four v) {
         out.u[j/2]=pack(widen(v.x[j])*0.07216878364870322f, widen(v.x[j+1])*0.07216878364870322f);
     return out;
 }
-extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, int q, int pitch) {
+extern "C" __global__ __launch_bounds__(256, 8) void normalize(B *base, int k, int q, int pitch) {
     // Assign columns like ATen ilpReduce on FP32 storage, including the short first vector.
     long long row = (long long)blockIdx.x * pitch;
     int offset = row & 3, t = threadIdx.x;
@@ -54,21 +54,21 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
     int lead = k % 2 == 0 ? pitch - k : 0;
     int limit = k + offset + lead;
     if (t < lead) p[t] = 0xff80;
-    if (t+1+blockIdx.x%q < q) p[limit-1-t] = 0xff80;
+    for (int j = t; j + 1 + blockIdx.x % q < q; j += 256) p[limit-1-j] = 0xff80;
     __syncthreads();
-    int begin = offset ? 1024 : 0;
-    int end = limit - (limit - begin) % 4096;
+    int begin = offset ? 256 : 0;
+    int end = limit - (limit - begin) % 1024;
     float m = -__int_as_float(0x7f800000);
     if (offset && t >= offset) m = widen(p[t]);
     #pragma unroll 8
-    for (int i = begin + 4*t; i < end; i += 4096) {
+    for (int i = begin + 4*t; i < end; i += 1024) {
         Four v;
         v.bits = *(unsigned long long*)(p+i);
         #pragma unroll
         for (int j = 0; j < 4; ++j) m = fmaxf(m, widen(v.x[j]));
     }
-    for (int i = end+t; i < limit; i += 1024) m = fmaxf(m, widen(p[i]));
-    m = scaled(narrow(reduce<false>(m)));
+    for (int i = end+t; i < limit; i += 256) m = fmaxf(m, widen(p[i]));
+    m = scaled(narrow(row_max(m)));
 
     // Max and write use a physically aligned load. Only FP32 addition order
     // must account for the alignment the unpadded row would have had.
@@ -77,26 +77,47 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
     const int stop = k + shift - (k + shift - start) % 4096;
     B *src = base + row + lead - shift;
     int delta = (shift - lead - offset) & 3;
-    float sum = 0;
-    if (shift && t >= shift) sum = expf(scaled(src[t]) - m);
-    #pragma unroll 8
-    for (int i = start + 4*t; i < stop; i += 4096) {
-        Four v;
-        v.bits = *(unsigned long long*)(src+i+delta);
-        if (delta) {
-            unsigned long long prev = *(unsigned long long*)(src+i+delta-4);
-            v.bits = (prev >> (64-16*delta)) | (v.bits << (16*delta));
-        }
-        v = scale4(v);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) sum += expf(widen(v.x[j]) - m);
+    // Each physical thread tracks four logical ATen lanes in original order.
+    float sums[4] = {};
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        int lane = t + u*256;
+        if (shift && lane >= shift) sums[u] = expf(scaled(src[lane]) - m);
     }
-    for (int i = stop+t; i < k+shift; i += 1024) sum += expf(scaled(src[i]) - m);
-    sum = reduce<true>(sum);
+    #pragma unroll 2
+    for (int tile = start; tile < stop; tile += 4096) {
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int i = tile + 4*(t + u*256);
+            Four v;
+            v.bits = *(unsigned long long*)(src+i+delta);
+            if (delta) {
+                unsigned long long prev = *(unsigned long long*)(src+i+delta-4);
+                v.bits = (prev >> (64-16*delta)) | (v.bits << (16*delta));
+            }
+            v = scale4(v);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) sums[u] += expf(widen(v.x[j]) - m);
+        }
+    }
+    __shared__ float group[32];
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        for (int i = stop+t+u*256; i < k+shift; i += 1024) sums[u] += expf(scaled(src[i]) - m);
+        float v = sums[u];
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) v += __shfl_down_sync(0xffffffff, v, d);
+        if (!(t&31)) group[(t+u*256)>>5] = v;
+    }
+    __syncthreads();
+    float y = group[t&31];
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) y += __shfl_down_sync(0xffffffff, y, d);
+    float sum = __shfl_sync(0xffffffff, y, 0);
 
     if (offset && t >= offset) p[t] = narrow(expf(scaled(p[t]) - m) / sum);
     #pragma unroll 8
-    for (int i = begin + 4*t; i < end; i += 4096) {
+    for (int i = begin + 4*t; i < end; i += 1024) {
         Four v;
         v.bits = *(unsigned long long*)(p+i);
         v = scale4(v);
@@ -106,7 +127,7 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
         }
         *(unsigned long long*)(p+i) = v.bits;
     }
-    for (int i = end+t; i < limit; i += 1024)
+    for (int i = end+t; i < limit; i += 256)
         p[i] = narrow(expf(scaled(p[i]) - m) / sum);
     if (lead) {
         // Match the leading partial 64-key tile before the aligned inner product.
@@ -167,7 +188,7 @@ def normalize(scores):
         kernel = _compile(scores.device)
         if kernel is None:
             return None
-        kernel(grid=(h * q, 1, 1), block=(1024, 1, 1), args=[scores, k, q, pitch])
+        kernel(grid=(h * q, 1, 1), block=(256, 1, 1), args=[scores, k, q, pitch])
     if k % 2 == 0 and pitch > k:
         return scores.as_strided((h, q, pitch), scores.stride())
     return scores

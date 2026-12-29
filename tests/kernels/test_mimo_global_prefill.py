@@ -150,3 +150,19 @@ def test_normalization_rounding():
             expected = scaled.softmax(-1, dtype=torch.float32).to(scores)
             assert normalize(scores) is scores
             assert torch.equal(scores.view(torch.int16), expected.view(torch.int16)), (width, rows, scale)
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("rows,width", [(255, 16384), (256, 16385), (257, 16386), (511, 16387), (512, 17407)])
+def test_causal_tail_crosses_thread_block(rows, width):
+    from trio_engine.kernels.mimo_global import normalize
+
+    generator = torch.Generator(device="cuda").manual_seed(2718)
+    scores = torch.randn((1, rows, width), generator=generator, device="cuda", dtype=torch.bfloat16)
+    scores[:, :, -1] = 256.0
+    scaled = scores * (192**-0.5)
+    future = torch.ones((rows, rows), dtype=torch.bool, device="cuda").triu_(1)
+    scaled[:, :, -rows:].masked_fill_(future, -torch.inf)
+    expected = scaled.softmax(-1, dtype=torch.float32).to(scores)
+    assert normalize(scores) is scores
+    assert torch.equal(scores.view(torch.int16), expected.view(torch.int16))
