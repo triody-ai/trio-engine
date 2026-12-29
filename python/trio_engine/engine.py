@@ -18,12 +18,12 @@ import queue
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import torch
 
-from ._core import PyScheduler, Refused
+from ._core import PyScheduler, Refused, _scan_token_ids
 from .arena import Arena, arena_bytes
 from .events import GOES_ON
 from .journal import Journal
@@ -54,6 +54,11 @@ class Clock:
 
     def ns(self) -> tuple[int | None, float, int]:
         return None if self.start is None else int(self.start * 1e9), float(self.rate), int(self.lead * 1e9)
+
+
+def scan_token_ids(ids: list[int], vocab: int, markers: Iterable[int], max_hits: int) -> list[tuple[int, int]] | None:
+    """Return (position, token) for each marker in a validated list, or None to use the caller's general path."""
+    return _scan_token_ids(ids, vocab, list(markers), max_hits)
 
 
 def chunk_for(steppers: list[Stepper], minimum: int = 2 << 20) -> int:

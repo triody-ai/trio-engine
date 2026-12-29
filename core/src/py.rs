@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyInt, PyList, PyTuple};
 
 use crate::cost::Resource;
 use crate::count::Histogram;
@@ -1144,9 +1144,36 @@ fn check_knobs(knobs: &Bound<'_, PyAny>) -> PyResult<()> {
     knobs_of(knobs).map(|_| ()).map_err(PyValueError::new_err)
 }
 
+/// Validate plain token IDs and locate markers in one pass. None returns
+/// control to the caller's general path, including its validation errors.
+/// Bound the scratch space even when the entire input is markers.
+#[pyfunction]
+fn _scan_token_ids(
+    ids: &Bound<'_, PyAny>,
+    vocab: i32,
+    markers: Vec<i32>,
+    max_hits: usize,
+) -> Option<Vec<(usize, i32)>> {
+    let mut hits = Vec::new();
+    for (i, item) in ids.cast_exact::<PyList>().ok()?.iter().enumerate() {
+        let id = item.cast_exact::<PyInt>().ok()?.extract::<i32>().ok()?;
+        if !(0..vocab).contains(&id) {
+            return None;
+        }
+        if markers.contains(&id) {
+            if hits.len() == max_hits {
+                return None;
+            }
+            hits.push((i, id));
+        }
+    }
+    Some(hits)
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(check_knobs, m)?)?;
+    m.add_function(wrap_pyfunction!(_scan_token_ids, m)?)?;
     m.add_class::<PyScheduler>()?;
     m.add_class::<Batch>()?;
     m.add_class::<Step>()?;

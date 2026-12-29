@@ -14,7 +14,7 @@ import torch
 from tokenizers.decoders import DecodeStream
 
 from . import pipeline, recipe
-from .engine import Engine, chunk_for
+from .engine import Engine, chunk_for, scan_token_ids
 from .models.mimo_input import ANSWER, AUDIO, END, IM_END_ID, IMAGE, media_limits, projection
 from .models.mimo_native import MiMo
 from .stepper import Manifest, Stepper
@@ -111,21 +111,28 @@ class ProjectedMiMo(MiMo):
     @torch.inference_mode()
     def project(self, ids, media, keys, turn, limit):
         turn.stats.update(encoded_images=0, encoded_clips=0, encoded_positions=0)
-        if not ids or any(t < 0 or t >= self.c["vocab_size"] for t in ids):
+        # The native scan returns only sparse pad positions. Preserve the exact
+        # Python comparisons and lookups for custom sequences and token types.
+        pads = scan_token_ids(ids, self.c["vocab_size"], self.pads, self.max_items)
+        if not ids or (pads is None and any(t < 0 or t >= self.c["vocab_size"] for t in ids)):
             raise ValueError("invalid MiMo prompt token")
         if set(media) != set(keys) or set(media) - set(self.pads.values()):
             raise ValueError("invalid MiMo media")
         for pad, kind in self.pads.items():
-            n = ids.count(pad)
+            n = ids.count(pad) if pads is None else sum(t == pad for _, t in pads)
             if n != len(media.get(kind, ())) or n != len(keys.get(kind, ())):
                 raise ValueError("MiMo media placeholder count mismatch")
         cursor = dict.fromkeys(self.pads.values(), 0)
         tokens = []
-        for t in ids:
+        start = 0
+        for pos, t in enumerate(ids) if pads is None else pads:
             kind = self.pads.get(t)
             if kind is None:
                 tokens.append(t)
                 continue
+            if pads is not None:
+                tokens.extend(ids[start:pos])
+                start = pos + 1
             i = cursor[kind]
             cursor[kind] += 1
             value = media[kind][i]
@@ -134,6 +141,8 @@ class ProjectedMiMo(MiMo):
             tokens.extend(span)
             if len(tokens) > limit:
                 raise ValueError("live context exhausted")
+        if pads is not None:
+            tokens.extend(ids[start:])
         if len(tokens) > limit:
             raise ValueError("live context exhausted")
         return tokens

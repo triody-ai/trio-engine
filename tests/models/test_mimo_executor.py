@@ -73,6 +73,7 @@ def test_project_validates_before_encoding_and_owns_text(worker):
     for prompt, error in (
         ([50, 50, -1], "prompt token"),
         ([50, model.c["vocab_size"]], "prompt token"),
+        ([50, 2**128], "prompt token"),
         ([50] * 1024, "placeholder"),
         ([50, 51], "placeholder"),
         (ids, "placeholder"),
@@ -142,6 +143,28 @@ def test_retained_exact_prefix_and_media_identity(worker, tmp_path):
         assert worker.sid is None and not worker.engine.callbacks
         await reply("anonymous", prompt, "a", [19, 20], None)
         assert worker.sid is None and not worker.model.media
+
+    asyncio.run(exercise())
+
+
+def test_same_list_longer_with_a_changed_token_restarts(worker):
+    async def exercise():
+        ids = [3, 4, 5]
+
+        async def reply(name):
+            stream = worker.generate(ids, {}, {}, limit=1, request_id=name, owner="alice")
+            ids.extend([int(text) async for text, _ in stream])
+
+        await reply("first")
+        sid = worker.sid
+        ids.append(7)
+        await reply("append")
+        assert worker.sid == sid and worker.stats["append"]["cached_tokens"] == 3
+        ids[1] = 2
+        ids.append(8)
+        await reply("edit")
+        assert worker.sid != sid and worker.stats["edit"]["cached_tokens"] == 0
+        assert worker.tokens == ids
 
     asyncio.run(exercise())
 
