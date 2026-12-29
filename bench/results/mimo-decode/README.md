@@ -64,7 +64,7 @@ These five alternating pairs per length measure only the multiplication of proba
 
 At K mod 8 of 2, 4 or 6 the reference uses a different reduction. In cancellation tests, adding zeros solely at the beginning or end could change the result. Instead, insert zeros after the first K mod 64 positions so each later tile retains its original inputs. A Triton copy repacks the 512 value elements per position, then the batched matrix multiplication runs on an aligned length. The K positions in the model, the cache, and all softmax inputs are unchanged.
 
-The same `--pv-only` command covers [183 even-length cases](pv-even.jsonl) across four seeds, including two cancellation probes. All 1,499,136 outputs matched the original BF16 bits. Events include temporary allocation on the warm allocator, probability and V packing, and multiplication. The first measurement follows one call per arm, with five pairs in alternating order.
+At revision `e449d46`, the same `--pv-only` command covers [183 even-length cases](pv-even.jsonl) across four seeds, including two cancellation probes. All 1,499,136 outputs matched the original BF16 bits. Events include temporary allocation on the warm allocator, probability and V packing, and multiplication. The first measurement follows one call per arm, with five pairs in alternating order.
 
 | K | Reference median ms | Including packing ms | Speedup |
 |---:|---:|---:|---:|
@@ -75,4 +75,19 @@ The same `--pv-only` command covers [183 even-length cases](pv-even.jsonl) acros
 | 524,282 | 3.522 | 0.990 | 3.56× |
 | 524,286 | 3.526 | 1.037 | 3.40× |
 
-The enabled even ranges are 32,490–32,766 and 65,534–524,286, excluding multiples of eight. At 524,286, packing adds 512 MiB of V and 64 MiB of probabilities. The checkpoint-config benchmark has separate `graph`, `odd_pv`, and `both_pv` arms so the incremental gains can be checked independently. These measurements concern one layer, not a complete request.
+The enabled even ranges are 32,490–32,766 and 65,534–524,286, excluding multiples of eight. Before fusing the page read, at 524,286, packing added 512 MiB of V and 64 MiB of probabilities. The checkpoint-config benchmark has separate `graph`, `odd_pv`, and `both_pv` arms so the incremental gains can be checked independently. These measurements concern one layer, not a complete request.
+
+## Projecting directly from pages
+
+The final path contracts each 32-row tile of keys directly from the paged cache. In the same pass it writes V in its final layout, including the zero gap for even K. This replaces the previous full KV staging buffer and the separate V repack. At odd K, each group of eight products is followed by eight zeros in registers to reproduce the reference accumulation. Omitting those zeros changed 1,080 of 33,554,368 BF16 scores at K=524,287 in a random test. Multiples of eight still use the original gather and attention.
+
+[Raw B300 records](paged-qk.jsonl) include 29 lengths under both random and cancellation inputs. Every QK score and staged V element matched. The last 36 records compare the new path to the previous odd and even PV kernels, holding the other native changes fixed. These are medians of three alternating pairs with seeded synthetic weights, resident compact KV, 512 and 160 prefill tokens and ten decode steps. The old benchmark above remains a separate control. The current `--pv-only` command starts with V in the final layout. The `odd_pv` and `both_pv` benchmark arms include direct page projection for their enabled lengths.
+
+| Final K | Ten steps before / after (ms) | Full turn before / after (ms) |
+|---:|---:|---:|
+| 32,499 | 166.96 / 163.42 | 347.34 / 343.82 |
+| 163,840 | 215.34 / 200.81 | 524.92 / 510.23 |
+| 471,859 | 348.52 / 301.64 | 1,234.73 / 1,188.04 |
+| 524,288 | 364.35 / 318.13 | 1,100.52 / 1,053.92 |
+
+All 21,970,944 logits matched bitwise and 144 of 144 greedy decisions agreed. The measurements exclude image encoding, networking, orchestration and external actions. At K=524,287 a single projection requires at least 1.34 GB of KV reads, 0.54 GB of V writes and 0.067 GB of score writes. At 8 TB/s that is about 0.243 ms assuming no redundant traffic, compared with a measured median of 0.351 ms. This estimate concerns projection only.

@@ -120,8 +120,14 @@ def measure_pv(length, seed):
     def reference():
         return torch.einsum("hrtk,khd->thrd", weights.unflatten(0, (4, 16)), values).reshape(1, -1)
 
+    # project() now delivers the final V layout, so its construction is outside PV timing.
+    packed = values
+    if length % 2 == 0:
+        gap = length % 64
+        packed = torch.cat((values[:gap], values.new_zeros(-length % 16, 4, 128), values[gap:]))
+
     def candidate():
-        return (mimo_decode.odd_pv if length % 2 else mimo_decode.even_pv)(weights, values)
+        return (mimo_decode.odd_pv if length % 2 else mimo_decode.even_pv)(weights, packed)
 
     ref = reference()
     assert_equal(ref, candidate())

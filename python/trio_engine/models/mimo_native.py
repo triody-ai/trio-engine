@@ -93,7 +93,7 @@ def _rows(batch, lengths, offsets, ppc, tpp, window):
             yield slice(lo, hi), (pages // ppc, pages % ppc, pos % tpp), mask
 
 
-def _attend(q, kv, spec, mask, sink, *, pv=None):
+def _attend(q, kv, spec, mask, sink):
     """Broadcast each KV head over its own query group. The sink is a logit with value zero."""
     groups, dim = spec.groups, spec.dim
     k, v = kv.split((groups * dim, groups * spec.value_dim), dim=-1)
@@ -106,8 +106,6 @@ def _attend(q, kv, spec, mask, sink, *, pv=None):
         scores = torch.cat((scores, sink[:, None, None].expand(-1, len(q), 1)), dim=-1)
     weights = F.softmax(scores, dim=-1, dtype=torch.float32)[..., : len(kv)].to(q.dtype)
     values = v.view(-1, groups, spec.value_dim)
-    if pv is not None:
-        return pv(weights, values)
     return torch.einsum("hrtk,khd->thrd", weights.unflatten(0, (groups, -1)), values).reshape(len(q), -1)
 
 
@@ -415,10 +413,10 @@ class MiMo(Stepper):
         layer[slots] = qkv[:, -spec.kv :]
         sink = self.weights.get(name + "attention_sink_bias")
         if self.decoders and len(q) == 1 and not spec.window and spec.kv == 1280:
-            from ..kernels.mimo_decode import even_pv, gather, odd_pv
+            from ..kernels.mimo_decode import even_pv, gather, odd_pv, project
 
-            kv = gather(layer, rows[0][1])
-            n = len(kv)
+            address = rows[0][1]
+            n = address[0].numel()
             if n % 2:
                 product = odd_pv if 16385 <= n <= 32767 or 65535 <= n <= 524287 else None
             else:
@@ -434,7 +432,12 @@ class MiMo(Stepper):
                 and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
                 and not os.environ.get("CUBLAS_WORKSPACE_CONFIG")
             )
-            result = _attend(q, kv, spec, None, sink, pv=product if use_pv else None)
+            if use_pv:
+                scores, values = project(q, layer, address)
+                weights = F.softmax(scores.mul_(spec.dim**-0.5), dim=-1, dtype=torch.float32).to(q.dtype)
+                result = product(weights, values)
+            else:
+                result = _attend(q, gather(layer, address), spec, None, sink)
         else:
             result = torch.cat([_attend(q[span], layer[address], spec, mask, sink) for span, address, mask in rows])
         return F.linear(result, self.weights[name + "o_proj.weight"])

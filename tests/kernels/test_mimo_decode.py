@@ -115,23 +115,38 @@ def test_reference_skips_capture():
 @pytest.mark.parametrize("odd", [True, False], ids=["odd_global_pv", "even_global_pv"])
 @torch.inference_mode()
 def test_global_pv(odd):
-    from trio_engine.kernels.mimo_decode import even_pv, odd_pv
+    from trio_engine.kernels.mimo_decode import even_pv, gather, odd_pv, project
 
     torch.manual_seed(831)
-    # Keep the actual KV row stride, including the 768 key elements.
-    kv = torch.randn((524287, 1280), device="cuda", dtype=torch.bfloat16)
+    layer = torch.randn((4096, 4, 32, 1600), device="cuda", dtype=torch.bfloat16)[..., 160:1440]
+    q = torch.randn((1, 4, 16, 192), device="cuda", dtype=torch.bfloat16)
+    q[..., 0] = q[..., 127] = 256
+    layer[..., 0:768:192] = 256
+    layer[..., 127:768:192] = -256
+    pages = torch.randperm(16384, device="cuda")
     if odd:
         lengths = (16385, 32489, 32499, 32767, 65535, 65537, 163841, 163843, 205001, 471859, 524285, 524287)
     else:
         lengths = (32490, 32766, 65534, 65538, 163834, 163838, 471850, 471852, 471854, 524282, 524284, 524286)
     for n in lengths:
-        values = kv[:n, 768:].view(n, 4, 128)
-        scores = torch.randn((64, 1, n), device="cuda", dtype=torch.bfloat16)
-        weights = scores.softmax(-1, dtype=torch.float32).bfloat16()
+        pos = torch.arange(n, device="cuda")
+        page = pages[pos // 32]
+        address = (page // 4, page % 4, pos % 32)
+        kv = gather(layer, address)
+        values = kv[:, 768:].view(n, 4, 128)
+        scores = torch.einsum("thrd,khd->hrtk", q, kv[:, :768].view(n, 4, 192)).flatten(0, 1)
+        projected, packed = project(q, layer, address)
+        assert torch.equal(projected.view(torch.int16), scores.view(torch.int16)), n
+        weights = scores.mul_(192**-0.5).softmax(-1, dtype=torch.float32).bfloat16()
         if not odd:
             # Opposite large terms expose a change in the first reduction tile.
+            gap, pad = n % 64, -n % 16
+            assert torch.equal(packed[:gap], values[:gap])
+            assert not packed[gap : gap + pad].count_nonzero()
+            assert torch.equal(packed[gap + pad :], values[gap:])
             values[31], values[158] = 256, -256
+            packed[31 + pad * (31 >= gap)], packed[158 + pad] = 256, -256
             weights[..., 31] = weights[..., 158] = 1
         expected = torch.einsum("hrtk,khd->thrd", weights.unflatten(0, (4, 16)), values).reshape(1, -1)
-        actual = (odd_pv if odd else even_pv)(weights, values)
+        actual = (odd_pv if odd else even_pv)(weights, packed)
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), n

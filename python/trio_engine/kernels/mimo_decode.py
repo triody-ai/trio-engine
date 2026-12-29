@@ -1,4 +1,4 @@
-"""One-token MiMo MXFP4 experts. Keep the routed indices on the device."""
+"""One-token MiMo MXFP4 experts and global attention."""
 
 import torch
 import torch.nn.functional as F
@@ -89,7 +89,7 @@ def gather(layer, address):
 
 
 @triton.jit(do_not_specialize=["n"])
-def _pv_segments(W, V, T, n, PARTS: tl.constexpr):
+def _pv_segments(W, V, T, n, PARTS: tl.constexpr, STRIDE: tl.constexpr):
     # SM103 SIMT restarts its segments at each partition boundary.
     SEGMENT: tl.constexpr = 512 // PARTS
     p = tl.program_id(1)
@@ -106,7 +106,7 @@ def _pv_segments(W, V, T, n, PARTS: tl.constexpr):
     acc = tl.full((4, 64), 0.0, tl.float32)
     for k in tl.range(start, end, loop_unroll_factor=8):
         w = tl.load(a + k).to(tl.float32)
-        v = tl.load(b + k * 1280).to(tl.float32)
+        v = tl.load(b + k * STRIDE).to(tl.float32)
         acc = tl.fma(tl.broadcast_to(w[:, None], (4, 64)), tl.broadcast_to(v[None, :], (4, 64)), acc)
     tl.store(T + p * 8192 + row[:, None] * 128 + col[None, :], acc)
 
@@ -130,29 +130,64 @@ def odd_pv(weights, values):
     parts = 4 if n <= 32767 else 2
     partials = weights.new_empty(parts * blocks, 8192, dtype=torch.float32)
     out = weights.new_empty(1, 8192)
-    _pv_segments[(32, parts * blocks)](weights, values, partials, n, parts, num_warps=2)
+    _pv_segments[(32, parts * blocks)](weights, values, partials, n, parts, values.stride(0), num_warps=2)
     _pv_finish[(256,)](partials, out, blocks, parts, num_warps=1)
     return out
 
 
-@triton.jit(do_not_specialize=["n"])
-def _insert_gap(V, OUT, n):
-    rows = tl.program_id(0) * 2 + tl.arange(0, 2)
-    cols = tl.arange(0, 512)
-    gap = n % 64
-    pad = 16 - n % 16
-    dest = rows + tl.where(rows >= gap, pad, 0)
-    x = tl.load(V + rows[:, None] * 1280 + cols[None, :])
-    tl.store(OUT + dest[:, None] * 512 + cols[None, :], x)
-
-
 def even_pv(weights, values):
-    # The reference starts the K reduction with a partial 64-position tile.
-    n = len(values)
+    """Insert zeros in the probabilities at the same gap project() left in V."""
+    n = weights.shape[-1]
     gap = n % 64
-    pad = 16 - n % 16
+    pad = -n % 16
     scores = torch.cat((weights[..., :gap], weights.new_zeros((64, 1, pad)), weights[..., gap:]), dim=-1)
-    v = values.new_empty((n + pad, 4, 128))
-    v[gap : gap + pad].zero_()
-    _insert_gap[(n // 2,)](values, v, n, num_warps=2)
-    return torch.bmm(scores.view(4, 16, n + pad), v.transpose(0, 1)).view(1, 8192)
+    return torch.bmm(scores.view(4, 16, n + pad), values.transpose(0, 1)).view(1, 8192)
+
+
+@triton.jit(do_not_specialize=["n", "pad"])
+def _project(Q, L, S, V, A, B, C, n, pad, S0: tl.constexpr, S1: tl.constexpr, S2: tl.constexpr, ODD: tl.constexpr):
+    R: tl.constexpr = 32
+    D: tl.constexpr = 32
+    i = tl.program_id(0) * R + tl.arange(0, R)
+    h = tl.program_id(1)
+    off = (
+        tl.load(A + i, mask=i < n, other=0).to(tl.int64) * S0
+        + tl.load(B + i, mask=i < n, other=0).to(tl.int64) * S1
+        + tl.load(C + i, mask=i < n, other=0).to(tl.int64) * S2
+    )
+    # Leave the leading incomplete reduction tile in place.
+    vi = i + tl.where(i >= n % 64, pad, 0)
+    m = h * 16 + tl.arange(0, 16)
+    acc = tl.full((16, R), 0.0, tl.float32)
+    for j in tl.static_range(0, 192, D):
+        d = j + tl.arange(0, D)
+        q = tl.load(Q + m[:, None] * 192 + d[None, :])
+        k = tl.load(L + off[:, None] + h * 192 + d[None, :], mask=i[:, None] < n, other=0.0)
+        if ODD:
+            # Odd-width QK accumulates groups of eight. Fill the second half
+            # of each 16-element MMA group with zeros in registers.
+            qa = tl.reshape(q, (16 * D // 8, 8))
+            kb = tl.reshape(k, (R * D // 8, 8))
+            qa = tl.reshape(
+                tl.permute(tl.join(qa, tl.full((16 * D // 8, 8), 0.0, tl.bfloat16)), (0, 2, 1)), (16, D * 2)
+            )
+            kb = tl.reshape(tl.permute(tl.join(kb, tl.full((R * D // 8, 8), 0.0, tl.bfloat16)), (0, 2, 1)), (R, D * 2))
+            acc = tl.dot(qa, tl.trans(kb), acc)
+        else:
+            acc = tl.dot(q, tl.trans(k), acc)
+    tl.store(S + m[:, None] * n + i[None, :], acc.to(tl.bfloat16), mask=i[None, :] < n)
+    cols = tl.arange(0, 128) + 128 * h
+    v = tl.load(L + off[:, None] + 768 + cols[None, :], mask=i[:, None] < n, other=0.0)
+    tl.store(V + vi[:, None] * 512 + cols[None, :], v, mask=i[:, None] < n)
+
+
+def project(q, layer, address):
+    """Read each KV row once. Contract K directly and stage compact V for PV."""
+    n = address[0].numel()
+    pad = 0 if n % 2 else -n % 16
+    s = layer.new_empty(64, 1, n)
+    v = layer.new_empty(n + pad, 4, 128)
+    if pad:
+        v[n % 64 : n % 64 + pad].zero_()
+    _project[(triton.cdiv(n, 32), 4)](q, layer, s, v, *address, n, pad, *layer.stride()[:3], n % 2 != 0, num_warps=1)
+    return s, v
