@@ -196,7 +196,10 @@ def normalize(scores):
 
 def project(q, k):
     """Align QK writes. Preserve the unpadded BF16 contraction order on B300."""
-    return _project(q, k, align=len(q) in (160, 512))
+    # A 747-position preview leaves 235 queries or 236 with pending EOS.
+    # Odd key counts require a different BF16 reduction and PV kernel.
+    preview = len(q) in (235, 236) and len(k) % 2 == 0
+    return _project(q, k, align=preview or len(q) in (160, 512))
 
 
 def _project(q, k, *, align):

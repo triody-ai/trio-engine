@@ -168,7 +168,7 @@ def _combine(P, Mix, Out, D: tl.constexpr, T: tl.constexpr, B: tl.constexpr):
     tl.store(Out + row * D + d, acc)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _prefix(Ids, Start, Half, M, K: tl.constexpr, B: tl.constexpr):
     i = tl.arange(0, K)
     ids = tl.load(Ids + i, mask=i < M, other=0).to(tl.int32)
@@ -180,7 +180,7 @@ def _prefix(Ids, Start, Half, M, K: tl.constexpr, B: tl.constexpr):
     tl.store(Start + tl.arange(0, 256), tl.cumsum(padded, 0) - padded)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _scatter(Ids, Start, Order, Experts, M, B: tl.constexpr, L: tl.constexpr):
     i = tl.program_id(0) * L + tl.arange(0, L)
     e = tl.load(Ids + i, mask=i < M, other=0).to(tl.int32)
@@ -201,9 +201,17 @@ def _align_prefill(ids, block):
     order = torch.full((n * block,), m, **kwargs)
     experts = torch.full((n,), 256, **kwargs)
     half = torch.zeros(257, **kwargs)
-    _prefix[(1,)](ids, start, half, m, triton.next_power_of_2(m), block, num_warps=8)
+    # The 512-token warmup must cover short tails too. Mask inactive pairs
+    # in the histogram instead of compiling a kernel for each route count.
+    capacity = max(512 * 8, triton.next_power_of_2(m))
+    _prefix[(1,)](ids, start, half, m, capacity, block, num_warps=8)
     _scatter[(triton.cdiv(m, 512),)](ids, start, order, experts, m, block, 512)
     return order, experts, half
+
+
+def warm_routes(device):
+    # No weights, random state or KV. Compile only the two routing kernels.
+    _align_prefill(torch.zeros((512, 8), dtype=torch.int64, device=device), 32)
 
 
 def direct(x, ids, mix, weights):

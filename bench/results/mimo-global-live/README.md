@@ -50,6 +50,7 @@ It cannot represent arbitrary user-supplied attention masks.
 | Global causal mask, no sink, 128–512 queries, 16,384–524,288 keys inclusive | NVRTC normalization and output-order optimization |
 | 160 or 512 queries, at least 32,000 keys, key count not divisible by 8 | Additional QK alignment and PV layout handling |
 | Odd key count in the previous row, V stride `(1280, 1)`, Triton import succeeds | In-register PV expansion |
+| 235 or 236 queries, at least 32,000 keys, even key count not divisible by 8 | [Live preview](../mimo-prefill-stalls/README.md) QK alignment and PV zero gap |
 | No Triton import or a different V stride | PyTorch PV contraction |
 | Other device, version, dtype or shape, sliding window, sink, no mask or nonempty `TRIO_REFERENCE_KERNELS` | Original native attention |
 | CUDA stream capture, missing NVRTC or private PyTorch loader, failed NVRTC compilation, unaligned score pointer | Original native attention |
