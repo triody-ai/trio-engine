@@ -581,6 +581,7 @@ def test_live_request_budget_counts_the_sample_in_flight(tmp_path):
     [
         # Observed boundaries with the release layout, including partial KV and media pages.
         (524288, 4, None, 1344, 0, 185251921920),
+        (524288, 4, None, 4494, 0, 185304350720),
         (195474, 2, 4 << 20, 1600, 6, 177519722496),
         (77455, 8, 4 << 20, 160, 2, 174818590720),
     ],
@@ -655,3 +656,83 @@ def test_compact_live_preflight(tmp_path, monkeypatch, limit, tpp, chunk, buffer
                 turn(limit, True)
                 with pytest.raises(ValueError):
                     model.check_live_capacity(engine, graph, limit=limit)
+
+
+def test_compact_live_history_reopen(tmp_path, monkeypatch):
+    """Replay the positions of two Taco requests after an active task crosses windows."""
+    config = release_config(tmp_path)
+    limit, minimum = 524288, 185304350720
+    prompt = [1] * 9688
+    media = []
+    for start, width in [(4510, 672), (5242, 672), (6116, 672), (6899, 1134), (8085, 672), (8831, 672)]:
+        prompt[start : start + width] = [-1] * width
+        media.append((("bytes", str(start).encode()), width))
+    assert prompt.count(-1) == 4494
+
+    class Encoder(Stepper):
+        manifest = Manifest(name="encoder", stride=limit, emit=config["hidden_size"] * 4)
+
+        def bind(self, binding):
+            self.page = binding.emit_class
+
+        def step(self, steps):
+            for step in steps:
+                emitted.extend(step.emit)
+            return [[(("pages", self.page, list(step.emit)), len(step.emit))] for step in steps]
+
+    class Count(MiMo):
+        def step(self, steps):
+            result = []
+            for step in steps:
+                assert step.start == len(seen)
+                assert len(step.embeds) == step.tokens.count(-1)
+                seen.extend(step.tokens)
+                consumed.extend(step.embeds)
+                calls.append((len(step.tokens), step.sample))
+                result.append(next(samples) if step.sample else None)
+            return result
+
+    model = Count(tmp_path, 512, dtype=torch.bfloat16, tokens_per_page=4, compact_kv=True)
+    weights = weight_bytes([(shape, dtype) for _, shape, dtype in _weights(config, model.specs, model.dtype)])
+
+    def reserve(path, arena, *args):
+        arena.reserve(weights)
+        return {}
+
+    monkeypatch.setattr("trio_engine.models.mimo_native._load", reserve)
+    graph = pipeline.llm("lm", "encoder", buffer=4494)
+    small = pipeline.llm("lm", "encoder", buffer=4493)
+    with Engine(START, "meta", memory=minimum, chunk_bytes=chunk_for([model]), overlap=False) as engine:
+        engine.add(Encoder())
+        engine.add(model)
+        assert model.check_live_capacity(engine, small, limit=limit) == minimum
+        assert model.check_live_capacity(engine, graph, limit=limit) == minimum
+        for layout in (small, graph, graph):
+            events, calls, seen, emitted, consumed = [], [], [], [], []
+            eos = 151645
+            answer = [42] * 8 + [eos, 43, eos]
+            samples = iter(answer)
+            sid = engine.open(
+                layout, {"lm": ("tokens", [])}, {"lm": {"max_new": limit, "eos": [eos]}}, on_event=events.append
+            )
+            if layout is small:
+                with pytest.raises(ValueError, match="oversized live media fragment"):
+                    engine.inject(sid, prompt, media, limit=limit, request_max_new=2048)
+                assert not engine.step() and not events and not calls and not emitted
+                assert engine.inject(sid, [3], [], limit=limit, request_max_new=1) == 0
+                while engine.step():
+                    pass
+                assert seen == [3] and calls == [(1, True)]
+                engine.abort(sid)
+                continue
+            assert engine.inject(sid, prompt, media, limit=limit, request_max_new=2048) == 0
+            while engine.step():
+                pass
+            assert engine.inject(sid, [2] * 103, [], limit=limit, request_max_new=2048) == 9
+            while engine.step():
+                pass
+            assert consumed == emitted and len(consumed) == 4494
+            assert seen == prompt + answer[:9] + [2] * 103 + [43]
+            assert calls == [(512, False)] * 18 + [(472, True)] + [(1, True)] * 8 + [(104, True), (1, True)]
+            assert [(e.pos, e.data[0]) for e in events if e.kind == "output"] == list(enumerate(answer))
+            engine.abort(sid)
