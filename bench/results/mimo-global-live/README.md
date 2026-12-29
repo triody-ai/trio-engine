@@ -12,3 +12,65 @@ per page. The two chunk sizes also take different dispatch paths. Test both
 on shuffled pages. Compare with the dense operator and include the split
 reduction in each timing. Check causal masking, every sampled head against
 FP32, and effects on whole-model logits separately. Keep decode fixed.
+
+## Synthetic B300 screen
+
+[Five separate profiles](profile.jsonl) per shape on the native BF16 path
+include allocation and gather from compact pages. With 512 queries and
+524,118 keys, median kernel times in milliseconds were 4.68 for gather,
+34.62 for QK, 10.25 for scaling, 61.79 for masking, 102.87 for the casts
+and softmax, and 55.32 for PV. Long rows repeatedly read and write the entire
+score matrix just to mask a small causal tail.
+
+The [paged kernel experiment](pager.jsonl) used #80 at b6274bc for global
+prefill only. It changed 35 of 48 greedy choices across four synthetic
+sequences. We rejected it. Random weights can amplify rounding errors.
+These counts do not measure real-model task quality.
+
+The [Triton screen](screen.jsonl) combines scaling, BF16 rounding, causal
+masking and FP32 expansion. It keeps the original shapes of both matrix
+products and calls the same PyTorch FP32 softmax for four heads at a time.
+This preserves row alignment even at odd key counts. Each of the 51 tested
+shape, seed, head-count and block-size combinations matched all reference
+output values. A tuple in the timing data denotes heads and block size.
+The baseline, labeled None, is the dense implementation from #88.
+
+For 512 queries at 524,118 keys the median of three warm alternating
+CUDA-event samples fell from 264.76 to 165.26 ms at seed 831. At seed 1729
+it fell from 264.76 to 165.26 ms. The candidate used four heads and 1,024
+elements per block. Increasing to eight heads saved under 1% on this shape.
+The sweep excludes gather, allocation of inputs, and compilation.
+
+## Full decoder check
+
+[One exploratory pair per length](triton.jsonl) compares #86, #88 and #89
+together with and without the Triton variant on one B300. The native
+48-layer stepper used synthetic packed weights, shuffled BF16 KV, and
+teacher-forced inputs. For both variants each trial restores the same
+sliding state, appends 512 and 160 positions, then runs ten single-token
+steps. All 48 logits tensors of 152,576 elements matched byte for byte.
+
+| Final position count | Global baseline ms | Global Triton ms | Whole baseline ms | Whole Triton ms |
+|---:|---:|---:|---:|---:|
+| 32,499 | 251 | 170 | 2,138 | 1,969 |
+| 163,840 | 1,023 | 722 | 3,370 | 2,801 |
+| 471,859 | 3,544 | 2,472 | 6,366 | 5,287 |
+| 524,288 | 3,272 | 2,184 | 6,051 | 5,085 |
+
+Global times sum event spans on nine prefill layers. Whole times add the
+wall times for the two appends and ten decode steps. They exclude ingesting
+the initial history, media encoding, client operations and network.
+The single pairs include profiling and host noise. Only compare rows across
+columns within this run.
+
+## Reproduce the single-layer comparison
+
+Use one B300, PyTorch 2.14.0+cu130 and native Trio. From the repository root,
+run the following commands. The script checks every output byte and records
+seven warm samples for each implementation. The compact KV layout for
+whole-model runs requires #88 separately.
+
+```sh
+PYTHONPATH=python python -m pytest -q tests/kernels/test_mimo_global_prefill.py
+PYTHONPATH=python python scripts/mimo_global_live_bench.py
+```
