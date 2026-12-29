@@ -30,7 +30,21 @@ template<bool add> __device__ float reduce(float a) {
     return partial[0];
 }
 
-union Four { unsigned long long bits; B x[4]; };
+union Four { unsigned long long bits; B x[4]; unsigned u[2]; };
+
+__device__ unsigned pack(float a, float b) {
+    unsigned x;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(x) : "f"(b), "f"(a));
+    return x;
+}
+
+__device__ Four scale4(Four v) {
+    Four out;
+    #pragma unroll
+    for (int j=0; j<4; j+=2)
+        out.u[j/2]=pack(widen(v.x[j])*0.07216878364870322f, widen(v.x[j+1])*0.07216878364870322f);
+    return out;
+}
 extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, int q, int pitch) {
     // Assign columns like ATen ilpReduce on FP32 storage, including the short first vector.
     long long row = (long long)blockIdx.x * pitch;
@@ -40,8 +54,7 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
     int lead = k % 2 == 0 ? pitch - k : 0;
     int limit = k + offset + lead;
     if (t < lead) p[t] = 0xff80;
-    // Mask at most q-1 future columns once, outside all three row scans.
-    if (t + 1 + blockIdx.x % q < q) p[limit-1-t] = 0xff80;
+    if (t+1+blockIdx.x%q < q) p[limit-1-t] = 0xff80;
     __syncthreads();
     int begin = offset ? 1024 : 0;
     int end = limit - (limit - begin) % 4096;
@@ -74,8 +87,9 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
             unsigned long long prev = *(unsigned long long*)(src+i+delta-4);
             v.bits = (prev >> (64-16*delta)) | (v.bits << (16*delta));
         }
+        v = scale4(v);
         #pragma unroll
-        for (int j = 0; j < 4; ++j) sum += expf(scaled(v.x[j]) - m);
+        for (int j = 0; j < 4; ++j) sum += expf(widen(v.x[j]) - m);
     }
     for (int i = stop+t; i < k+shift; i += 1024) sum += expf(scaled(src[i]) - m);
     sum = reduce<true>(sum);
@@ -85,9 +99,10 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
     for (int i = begin + 4*t; i < end; i += 4096) {
         Four v;
         v.bits = *(unsigned long long*)(p+i);
+        v = scale4(v);
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            v.x[j] = narrow(expf(scaled(v.x[j]) - m) / sum);
+        for (int j = 0; j < 4; j+=2) {
+            v.u[j/2]=pack(expf(widen(v.x[j])-m) / sum,expf(widen(v.x[j+1])-m) / sum);
         }
         *(unsigned long long*)(p+i) = v.bits;
     }

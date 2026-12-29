@@ -46,6 +46,14 @@ The loader uses a private PyTorch API, so the version check is intentional.
 An unavailable compiler or module loader leaves the scores untouched and
 uses the original PyTorch path. A launch error propagates to the caller.
 
+## Packed conversion
+
+Use the two-lane BF16 conversion instruction for scaling and writing
+adjacent values. [Two alternating pairs](packed.jsonl) at 90% lowered
+mean prefill from 911 to 891 ms and the synthetic turn from 1,277 to
+1,257 ms. At capacity, prefill fell from 759 to 737 ms and the turn fell
+from 1,142 to 1,120 ms. All 7,323,648 sampled logits matched.
+
 ## Odd-width accumulation
 
 The [odd-width decoder check](odd-pv.jsonl) compares two ways to add
