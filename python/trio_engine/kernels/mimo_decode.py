@@ -36,6 +36,24 @@ def _combine(X, MIX, OUT, N: tl.constexpr):
     tl.store(OUT + i, acc)
 
 
+def _expert_projection(hidden, matrices, ids, scratch, down=False):
+    w, scale = matrices
+    size = scratch.shape[1]
+    out = []
+    for start in (0, 4):
+        _unpack[(size // 2048, 4)](
+            w, scale, ids[:, start:], scratch, w.stride(0), scale.stride(0), size, 1024, num_warps=2
+        )
+        if down:
+            y = torch.bmm(scratch.view(4, 4096, 2048), hidden[start : start + 4, :, None])
+            out.append(y.squeeze(-1))
+        else:
+            # Wider GEMVs select a different accumulation order on SM103.
+            for pair in scratch.split(2):
+                out.append(F.linear(hidden, pair.view(4096, 4096)).view(2, 2048))
+    return torch.cat(out)
+
+
 def decode(x, ids, mix, weights):
     """Eight selected experts, processed in ascending expert order like the reference."""
     ids, order = ids.sort()
@@ -44,26 +62,57 @@ def decode(x, ids, mix, weights):
     scratch = x.new_empty((4, 2048 * 4096))
 
     def project(hidden, matrices, down=False):
-        w, scale = matrices
-        size = scratch.shape[1]
-        out = []
-        for start in (0, 4):
-            _unpack[(size // 2048, 4)](
-                w, scale, ids[:, start:], scratch, w.stride(0), scale.stride(0), size, 1024, num_warps=2
-            )
-            if down:
-                y = torch.bmm(scratch.view(4, 4096, 2048), hidden[start : start + 4, :, None])
-                out.append(y.squeeze(-1))
-            else:
-                # Wider GEMVs select a different accumulation order on SM103.
-                for pair in scratch.split(2):
-                    out.append(F.linear(hidden, pair.view(4096, 4096)).view(2, 2048))
-        return torch.cat(out)
+        return _expert_projection(hidden, matrices, ids, scratch, down)
 
     gate, up, down = weights
     y = project(F.silu(project(x, gate)) * project(x, up), down, down=True)
     out = torch.empty_like(x)
     _combine[(16,)](y, mix, out, 4096, enable_fp_fusion=False)
+    return out
+
+
+@triton.jit
+def _route(IDS, SCORES, ORDERED, MIX):
+    i = tl.arange(0, 8)
+    ids = tl.load(IDS + i).to(tl.int32)
+    # Top-k indices are distinct even when scores tie. Normalize in original
+    # top-k order, then use the count of smaller indices as the destination.
+    rank = tl.sum((ids[:, None] > ids[None, :]).to(tl.int32), 1)
+    scores = tl.load(SCORES + ids)
+    total = tl.sum(scores, 0)
+    # Round exactly as the separate FP32 addition of 1e-20 and division.
+    denom = tl.inline_asm_elementwise(
+        "add.rn.f32 $0, $1, 0f1e3ce508;", constraints="=f,f", dtype=tl.float32, is_pure=True, pack=1, args=[total]
+    )
+    tl.store(ORDERED + rank, ids.to(tl.int64))
+    tl.store(MIX + rank, tl.div_rn(scores, denom))
+
+
+def route(ids, scores):
+    ordered = torch.empty_like(ids)
+    mix = scores.new_empty(1, 8)
+    _route[(1,)](ids, scores, ordered, mix, num_warps=1, enable_fp_fusion=False)
+    return ordered, mix
+
+
+@triton.jit
+def _append_window(RING, PRIOR, WRITE, CURRENT, OUT):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * 512 + tl.arange(0, 512)
+    if row < 127:
+        src = tl.load(PRIOR + row)
+        value = tl.load(RING + src * 2560 + cols)
+    else:
+        slot = tl.load(WRITE)
+        value = tl.load(CURRENT + cols)
+        tl.store(RING + slot * 2560 + cols, value)
+    tl.store(OUT + row * 2560 + cols, value)
+
+
+def append_window(ring, prior, write, current):
+    """Full active window only. The 127 reads exclude the slot being replaced."""
+    out = torch.empty_like(ring)
+    _append_window[(128, 5)](ring, prior, write, current, out, num_warps=2)
     return out
 
 
