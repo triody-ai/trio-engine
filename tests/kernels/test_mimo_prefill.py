@@ -79,12 +79,21 @@ def test_prefill_exact(monkeypatch):
     from trio_engine.kernels import mimo_grouped, mimo_prefill
 
     before = torch.cuda.get_rng_state(dev)
+    warmed = []
+    original = mimo_grouped.warm_routes
+
+    def warm(device):
+        warmed.append(device)
+        original(device)
+
+    monkeypatch.setattr(mimo_grouped, "warm_routes", warm)
     fast = mimo._prefill_layers(c, dev, torch.bfloat16, w)[0]
     assert torch.equal(before, torch.cuda.get_rng_state(dev))
     monkeypatch.setattr(mimo_grouped, "_native_unpack", lambda: False)
     fallback = mimo._prefill_layers(c, dev, torch.bfloat16, w)[0]
     assert fallback[0] is mimo_prefill.prefill
-    for n in (1, 2, 3, 32, 53, 127, 160, 512, 17, 160):
+    assert warmed == ([dev] if fast[0] is mimo_grouped.direct else [])
+    for n in (1, 2, 3, 32, 53, 127, 160, 512, 213, 235, 236, 17, 160):
         if n == 17:
             # Force the final experts to span offsets beyond 2 GiB.
             bias[-8:] = 10

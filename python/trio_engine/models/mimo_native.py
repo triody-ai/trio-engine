@@ -334,6 +334,8 @@ def _prefill_layers(c, device, dtype, weights, *, views=None):
         aligned = all(w.data_ptr() % 16 == 0 and w.stride(0) % 16 == 0 for w, _ in matrices)
         same_scale_stride = matrices[0][1].stride(0) == matrices[1][1].stride(0)
         layers[i] = (project if aligned and same_scale_stride else prefill, matrices)
+    if mimo_grouped and any(fn is mimo_grouped.direct for fn, _ in layers.values()):
+        mimo_grouped.warm_routes(device)
     return layers
 
 
