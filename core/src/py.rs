@@ -852,7 +852,7 @@ impl PyScheduler {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (id, stream, tokens, elements, limit, prefill_only, condition=None))]
+    #[pyo3(signature = (id, stream, tokens, elements, limit, prefill_only, condition=None, request_max_new=None))]
     fn inject(
         &mut self,
         id: u64,
@@ -862,10 +862,11 @@ impl PyScheduler {
         limit: usize,
         prefill_only: bool,
         condition: Option<Vec<i32>>,
+        request_max_new: Option<u32>,
     ) -> PyResult<u32> {
         let s = self.stream(id, stream)?;
         self.inner
-            .inject_conditioned(
+            .inject_request(
                 id,
                 s,
                 tokens,
@@ -873,6 +874,7 @@ impl PyScheduler {
                 limit,
                 prefill_only,
                 condition.unwrap_or_default(),
+                request_max_new,
             )
             .map_err(PyValueError::new_err)
     }

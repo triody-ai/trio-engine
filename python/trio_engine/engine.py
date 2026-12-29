@@ -415,14 +415,16 @@ class Engine:
         limit: int,
         prefix: int,
         prefill_only: bool = False,
+        request_max_new: int | None = None,
     ) -> int:
         """First injection on a decoder supporting step.restore. Return reused positions.
 
+        The optional reply budget works as in `inject`.
         Only mark a public text prefix. The scheduler compares every token,
         rounds down to whole KV pages and keeps logits on the private suffix.
         """
         with self.wake:
-            self.core.inject(session, "media", tokens, media, limit, prefill_only, condition)
+            self.core.inject(session, "media", tokens, media, limit, prefill_only, condition, request_max_new)
             reused = self.core.cache_prefix(session, prefix)
             self.wake.notify()
             return reused
@@ -436,6 +438,7 @@ class Engine:
         *,
         limit: int,
         prefill_only: bool = False,
+        request_max_new: int | None = None,
     ) -> int:
         """Extend an open encoder-decoder session at the next sample boundary.
 
@@ -443,13 +446,18 @@ class Engine:
         one encoded media position. Optional condition tokens are appended atomically
         to a decoder row. The result is the first output position
         that can use the new input. A step in flight finishes on the old input.
-        The context limit reserves the remaining output budget. With
-        prefill_only, read without sampling, even after decoding began. An
+        By default the context reserves every remaining output allowed by
+        the session's `max_new`. Set `request_max_new` on each injection to
+        reserve only this reply, including EOS. It pauses at this many new
+        outputs or an earlier stop token. Use zero for a prefill-only input.
+        The cumulative session cap still applies. An allowance that exceeds
+        it or the context is rejected before queuing any part of the input.
+        With prefill_only, read without sampling, even after decoding began. An
         empty prefill on a live session pauses at the returned position.
         A later nonempty fragment resumes on the saved KV and recurrent state.
         """
         with self.wake:
-            first = self.core.inject(session, "media", tokens, media, limit, prefill_only, condition)
+            first = self.core.inject(session, "media", tokens, media, limit, prefill_only, condition, request_max_new)
             self.wake.notify()
             return first
 

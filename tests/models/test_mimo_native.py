@@ -505,3 +505,54 @@ def test_compact_kv_live_capacity(tmp_path, monkeypatch):
                     assert start == cursor
                     cursor += n
                 assert cursor == limit - 1  # The last sample has no next step.
+
+
+def test_live_request_budget_counts_the_sample_in_flight(tmp_path):
+    checkpoint(tmp_path, packed=True)
+    events = []
+
+    class Feed(Stepper):
+        manifest = Manifest(name="encoder", stride=64, emit=64 * 4)
+
+        def bind(self, binding):
+            pass
+
+    class Append(MiMo):
+        def step(self, steps):
+            if steps[0].start == 0:
+                # Ten input tokens, the current sample, one appended input and two further samples.
+                with pytest.raises(ValueError, match="live context exhausted"):
+                    engine.inject(sid, [8], [], limit=13, request_max_new=2)
+                assert engine.inject(sid, [8], [], limit=14, request_max_new=2) == 1
+                # The queued token now also counts. Rejecting another append must leave it intact.
+                with pytest.raises(ValueError, match="live context exhausted"):
+                    engine.inject(sid, [9], [], limit=14, request_max_new=2)
+            return super().step(steps)
+
+    with Engine(START, "cpu", memory=32 << 20, overlap=False) as engine:
+        engine.add(Feed())
+        engine.add(Append(tmp_path, 64, compact_kv=True))
+        sid = engine.open(
+            pipeline.llm("lm", "encoder", buffer=64),
+            {"lm": ("tokens", [])},
+            {"lm": {"max_new": 6, "eos": [], "temperature": 0.0}},
+            on_event=events.append,
+        )
+        prompt = PROMPTS[0]
+        with pytest.raises(ValueError, match="invalid live request budget"):
+            engine.inject(sid, prompt, [], limit=14, request_max_new=0)
+        assert engine.inject(sid, prompt, [], limit=14, request_max_new=1) == 0
+        while engine.step():
+            pass
+        first = run(tmp_path, 64, [prompt])[0][0]
+        more = run(tmp_path, 64, [prompt + [first, 8]])[0][:2]
+        assert [event.data[0] for event in events if event.kind == "output"] == [first, *more]
+        assert engine.inject(sid, [7], [], limit=15, prefill_only=True, request_max_new=0) == 3
+        while engine.step():
+            pass
+        assert engine.inject(sid, [5], [], limit=17, request_max_new=1) == 3
+        while engine.step():
+            pass
+        engine.abort(sid)
+        last = run(tmp_path, 64, [prompt + [first, 8, *more, 7, 5]])[0][0]
+        assert [event.data[0] for event in events if event.kind == "output"] == [first, *more, last]
