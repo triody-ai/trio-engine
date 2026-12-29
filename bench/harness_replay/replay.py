@@ -288,8 +288,9 @@ def main():
             result["context"] = args.context
             result["max_num_batched_tokens"] = worker.batch
             mode = os.getenv("TRIO_MIMO_ONLINE_PREFILL")
-            result["online_prefill_requested"] = mode in ("1", "fold4")
-            result["fold4_requested"] = mode == "fold4"
+            result["online_prefill_requested"] = mode in ("1", "fold4", "fold4-b3")
+            result["fold4_requested"] = mode in ("fold4", "fold4-b3")
+            result["fold4_b3_requested"] = mode == "fold4-b3"
         print(json.dumps(result, indent=2, allow_nan=False))
         if result.get("truncated"):
             raise SystemExit(1)

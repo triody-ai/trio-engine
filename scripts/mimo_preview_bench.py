@@ -130,10 +130,11 @@ class Trace:
         probe(
             mimo_online, "online", "online", lambda a, y: self.qks.append((self.idx, len(a[0]), len(a[1]), len(a[1])))
         )
-        if os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "fold4":
+        if os.getenv("TRIO_MIMO_ONLINE_PREFILL") in ("fold4", "fold4-b3"):
             from trio_engine.kernels import mimo_folded
 
             probe(mimo_folded, "folded", "folded")
+            probe(torch.ops.aten._scaled_dot_product_cudnn_attention, "default", "history")
         probe(mimo_online, "sliding", "sliding")
         probe(native, "_read_prefill", "gather")
         probe(op, "normalize", "norm")
@@ -161,7 +162,11 @@ class Trace:
             assert counts["route"] == 47 and counts["sample"] == int(step.sample), counts
             projections = Counter((u, v, pitch) for i, u, v, pitch in self.qks if i == idx)
             fused = native._online_prefill()
-            folded = os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "fold4" and k - q > 65536
+            mode = os.getenv("TRIO_MIMO_ONLINE_PREFILL")
+            folded = mode in ("fold4", "fold4-b3") and k - q > 65536
+            blocks = (k - q - 1) // 65536 if folded else 0
+            calls = blocks // 3 + blocks % 3 if mode == "fold4-b3" and q <= 768 else blocks
+            assert counts["history"] == 9 * calls, counts
             assert counts["folded"] == (9 if folded else 0), counts
             assert counts["sliding"] == (39 if fused else 0), counts
             assert counts["gather"] == (9 if q > 512 else 0), counts
@@ -296,7 +301,9 @@ def run_case(m, pages, state, tier, j, repeats, trace, mode):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--seed", type=int, default=831)
-    p.add_argument("--fold4", action="store_true", help="select folded long-history attention on arm D")
+    plans = p.add_mutually_exclusive_group()
+    plans.add_argument("--fold4", action="store_true", help="select folded long-history attention on arm D")
+    plans.add_argument("--fold4-b3", action="store_true", help="batch three folded history blocks on arm D")
     p.add_argument("--repeats", type=int, default=5)
     p.add_argument("--tiers", type=int, nargs="+", choices=TIERS, default=TIERS)
     p.add_argument("--frames", type=int, nargs="+", choices=range(5))
@@ -310,10 +317,10 @@ def main():
     torch.manual_seed(args.seed)
     m = native.MiMo(".", 1024, dtype=torch.bfloat16, tokens_per_page=4, compact_kv=True)
     assert len(m.specs) == 48 and m.cfg.max_position >= bench.CAPACITY
-    mode = "fold4" if args.fold4 else "1"
+    mode = "fold4-b3" if args.fold4_b3 else "fold4" if args.fold4 else "1"
     os.environ["TRIO_MIMO_ONLINE_PREFILL"] = mode
-    if args.fold4 and not (torch.backends.cudnn.enabled and torch.backends.cudnn.version() == 92400):
-        p.error("--fold4 needs cuDNN 9.24.0")
+    if mode != "1" and not (torch.backends.cudnn.enabled and torch.backends.cudnn.version() == 92400):
+        p.error("folded attention needs cuDNN 9.24.0")
     grouped_ms = []
     original = mg.warm_direct
 
@@ -339,7 +346,8 @@ def main():
         torch=torch.__version__,
         bind_s=perf_counter() - t0,
         grouped_warm_ms=grouped_ms[0],
-        fold4_requested=args.fold4,
+        fold4_requested=mode != "1",
+        fold4_b3_requested=args.fold4_b3,
         layers=48,
         routes=47,
         global_layers=9,

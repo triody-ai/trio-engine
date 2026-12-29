@@ -122,6 +122,18 @@ This changes rounding again. Shorter histories use the original online
 path when eligible. `fold4_requested` records the requested setting even
 if the trace never reaches that length.
 
+Set `TRIO_MIMO_ONLINE_PREFILL=fold4-b3` to batch groups of three full
+history blocks in one cuDNN call. This experimental mode uses the same
+block boundaries and merge order as `fold4`. It activates only for
+513–768 queries with at least 196609 earlier positions. Remaining full
+blocks run individually. This groups blocks from one sequence and
+does not enable concurrent sessions. The extra 768-row plan is warmed
+both during bind and on the Live executor thread, adding startup time
+and a temporary buffer of about 480 MiB for the warmup KV. A first
+call on another thread may still compile. `fold4_b3_requested` records
+the selection independently of whether a frame was eligible. Only
+synthetic inputs have been compared with this mode on B300.
+
 For a repeatable five-tier **synthetic** comparison, use the same installation
 and a directory containing the model's `config.json`. This uses one B300 with
 the native 48-layer model, generated packed weights and synthetic KV in the
@@ -133,10 +145,12 @@ repo=$PWD
     python "$repo/scripts/mimo_preview_bench.py" --seed 831 --frames 0 1 --repeats 5)
 ```
 
-Append `--fold4` to that command to select folded history for D. The
-instrumented pass verifies nine `folded` calls on eligible frames. The
-`online` span already includes these calls. The benchmark includes both
-widths of the folded plans in `bind_s`.
+Append `--fold4` or `--fold4-b3` to select a history mode for D. The
+instrumented pass verifies nine `folded` calls on eligible frames and
+the count of dense cuDNN history calls. At 512K the latter drops from
+63 to 27 for a 748-row preview with seven complete history blocks.
+The `online` span already includes both measurements. The benchmark
+includes plan warmup in `bind_s`.
 
 The outer arrays in `hot` are A (512 plus tail), B (one paired step) and D
 (experimental online). The benchmark restores all modified global slots and

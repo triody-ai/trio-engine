@@ -225,7 +225,13 @@ def test_live_eos_rewrites_only_the_silence_contract(tmp_path):
 
 @pytest.mark.parametrize(
     "mode,online,folded",
-    [("0", False, False), ("unknown", False, False), ("1", True, False), ("fold4", True, True)],
+    [
+        ("0", False, False),
+        ("unknown", False, False),
+        ("1", True, False),
+        ("fold4", True, True),
+        ("fold4-b3", True, True),
+    ],
 )
 def test_native_prefill_metadata(tmp_path, monkeypatch, capsys, mode, online, folded):
     import replay as cli
@@ -241,3 +247,4 @@ def test_native_prefill_metadata(tmp_path, monkeypatch, capsys, mode, online, fo
     cli.main()
     result = json.loads(capsys.readouterr().out)
     assert result["online_prefill_requested"] is online and result["fold4_requested"] is folded
+    assert result["fold4_b3_requested"] is (mode == "fold4-b3")
