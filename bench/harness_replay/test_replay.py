@@ -221,3 +221,23 @@ def test_live_eos_rewrites_only_the_silence_contract(tmp_path):
     assert "<|im_start|>assistant\n<think></think><|im_end|>" in worker.inputs[1]
     assert "literal []" in worker.inputs[1]
     assert load(path)[0] == trace
+
+
+@pytest.mark.parametrize(
+    "mode,online,folded",
+    [("0", False, False), ("unknown", False, False), ("1", True, False), ("fold4", True, True)],
+)
+def test_native_prefill_metadata(tmp_path, monkeypatch, capsys, mode, online, folded):
+    import replay as cli
+
+    async def run(*args, **kwargs):
+        return {}
+
+    (tmp_path / "tokenizer.json").write_text("{}")
+    monkeypatch.setattr(sys, "argv", ["replay", "unused", "--native", str(tmp_path)])
+    monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", mode)
+    monkeypatch.setattr(cli, "native", lambda *a, **kw: SimpleNamespace(batch=1024, shutdown=lambda: None))
+    monkeypatch.setattr(cli, "replay", run)
+    cli.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["online_prefill_requested"] is online and result["fold4_requested"] is folded

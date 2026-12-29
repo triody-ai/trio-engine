@@ -130,6 +130,10 @@ class Trace:
         probe(
             mimo_online, "online", "online", lambda a, y: self.qks.append((self.idx, len(a[0]), len(a[1]), len(a[1])))
         )
+        if os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "fold4":
+            from trio_engine.kernels import mimo_folded
+
+            probe(mimo_folded, "folded", "folded")
         probe(mimo_online, "sliding", "sliding")
         probe(native, "_read_prefill", "gather")
         probe(op, "normalize", "norm")
@@ -156,7 +160,9 @@ class Trace:
             assert counts["mlp"] == 48 and counts["swa"] == 39 and counts["global"] == 9, counts
             assert counts["route"] == 47 and counts["sample"] == int(step.sample), counts
             projections = Counter((u, v, pitch) for i, u, v, pitch in self.qks if i == idx)
-            fused = os.environ.get("TRIO_MIMO_ONLINE_PREFILL") == "1"
+            fused = native._online_prefill()
+            folded = os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "fold4" and k - q > 65536
+            assert counts["folded"] == (9 if folded else 0), counts
             assert counts["sliding"] == (39 if fused else 0), counts
             assert counts["gather"] == (9 if q > 512 else 0), counts
             assert counts["online"] == (9 if fused else 0), counts
@@ -180,7 +186,7 @@ class Trace:
         return chunks, routes, values.cpu().numpy()
 
 
-def run_case(m, pages, state, tier, j, repeats, trace):
+def run_case(m, pages, state, tier, j, repeats, trace, mode):
     steps = plan(m, pages, state, tier, j)
     one = steps[1][0]
     slots = ArBatch.build([one], m.tpp, m.ppc, m.device).slots.unbind(1)
@@ -196,7 +202,7 @@ def run_case(m, pages, state, tier, j, repeats, trace):
 
     def forward(b, monitor):
         restore()
-        os.environ["TRIO_MIMO_ONLINE_PREFILL"] = str(int(b == 2))
+        os.environ["TRIO_MIMO_ONLINE_PREFILL"] = mode if b == 2 else "0"
         work = steps[min(b, 1)]
         with ExitStack() as stack:
             if monitor:
@@ -290,6 +296,7 @@ def run_case(m, pages, state, tier, j, repeats, trace):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--seed", type=int, default=831)
+    p.add_argument("--fold4", action="store_true", help="select folded long-history attention on arm D")
     p.add_argument("--repeats", type=int, default=5)
     p.add_argument("--tiers", type=int, nargs="+", choices=TIERS, default=TIERS)
     p.add_argument("--frames", type=int, nargs="+", choices=range(5))
@@ -303,7 +310,10 @@ def main():
     torch.manual_seed(args.seed)
     m = native.MiMo(".", 1024, dtype=torch.bfloat16, tokens_per_page=4, compact_kv=True)
     assert len(m.specs) == 48 and m.cfg.max_position >= bench.CAPACITY
-    os.environ["TRIO_MIMO_ONLINE_PREFILL"] = "1"
+    mode = "fold4" if args.fold4 else "1"
+    os.environ["TRIO_MIMO_ONLINE_PREFILL"] = mode
+    if args.fold4 and not (torch.backends.cudnn.enabled and torch.backends.cudnn.version() == 92400):
+        p.error("--fold4 needs cuDNN 9.24.0")
     grouped_ms = []
     original = mg.warm_direct
 
@@ -329,6 +339,7 @@ def main():
         torch=torch.__version__,
         bind_s=perf_counter() - t0,
         grouped_warm_ms=grouped_ms[0],
+        fold4_requested=args.fold4,
         layers=48,
         routes=47,
         global_layers=9,
@@ -341,7 +352,7 @@ def main():
     checks = []
     for tier in args.tiers:
         for j in args.frames or (range(5) if tier == 524288 else range(2)):
-            checks.append(run_case(m, pages, state, tier, j, args.repeats, trace))
+            checks.append(run_case(m, pages, state, tier, j, args.repeats, trace, mode))
     emit(
         "done",
         elapsed_s=perf_counter() - t0,
