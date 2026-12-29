@@ -36,7 +36,13 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
     long long row = (long long)blockIdx.x * pitch;
     int offset = row & 3, t = threadIdx.x;
     B *p = base + row - offset;
-    int limit = k + offset, visible = limit - q + 1 + blockIdx.x % q;
+    // Left padding on even widths will become a zero gap in the PV reduction.
+    int lead = k % 2 == 0 ? pitch - k : 0;
+    if (lead) {
+        if (t < lead) p[t] = 0xff80;
+        __syncthreads();
+    }
+    int limit = k + offset + lead, visible = limit - q + 1 + blockIdx.x % q;
     int begin = offset ? 1024 : 0;
     int end = limit - (limit - begin) % 4096;
     float m = -__int_as_float(0x7f800000);
@@ -57,16 +63,17 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
     const int start = shift ? 1024 : 0;
     const int stop = k + shift - (k + shift - start) % 4096;
     const int bound = k + shift - q + 1 + blockIdx.x % q;
-    B *src = base + row - shift;
+    B *src = base + row + lead - shift;
+    int delta = (shift - lead - offset) & 3;
     float sum = 0;
     if (shift && t >= shift) sum = expf(scaled(src[t]) - m);
     #pragma unroll 8
     for (int i = start + 4*t; i < stop; i += 4096) {
         Four v;
-        v.bits = *(unsigned long long*)(p+i);
-        if (shift != offset) {
-            unsigned long long prev = *(unsigned long long*)(p+i-4);
-            v.bits = (prev >> (64-16*shift)) | (v.bits << (16*shift));
+        v.bits = *(unsigned long long*)(src+i+delta);
+        if (delta) {
+            unsigned long long prev = *(unsigned long long*)(src+i+delta-4);
+            v.bits = (prev >> (64-16*delta)) | (v.bits << (16*delta));
         }
         #pragma unroll
         for (int j = 0; j < 4; ++j) if (i+j < bound) sum += expf(scaled(v.x[j]) - m);
@@ -87,6 +94,14 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
     }
     for (int i = end+t; i < limit; i += 1024)
         p[i] = i < visible ? narrow(expf(scaled(p[i]) - m) / sum) : 0;
+    if (lead) {
+        // Match the leading partial 64-key tile before the aligned inner product.
+        __syncthreads();
+        int front = k % 64;
+        B moved = t < front ? p[t+lead] : 0;
+        __syncthreads();
+        if (t < front + lead) p[t] = moved;
+    }
 }
 """
 
@@ -139,6 +154,8 @@ def normalize(scores):
         if kernel is None:
             return None
         kernel(grid=(h * q, 1, 1), block=(1024, 1, 1), args=[scores, k, q, pitch])
+    if k % 2 == 0 and pitch > k:
+        return scores.as_strided((h, q, pitch), scores.stride())
     return scores
 
 
@@ -146,17 +163,30 @@ def project(q, k):
     """Align QK writes. Preserve the unpadded BF16 contraction order on B300."""
     width = len(k)
     if len(q) in (160, 512) and width >= 32_000 and width % 8:
-        k = torch.nn.functional.pad(k, (0, 0, 0, -width % 8))
         if width % 2:
+            k = torch.nn.functional.pad(k, (0, 0, 0, -width % 8))
             # Pair each group of eight with zeros. Direct alignment changes
             # accumulation from eight products to sixteen on odd strides.
             q = torch.nn.functional.pad(q.unflatten(-1, (24, 8)), (0, 8)).flatten(-2)
             k = torch.nn.functional.pad(k.view(-1, 4, 24, 8), (0, 8)).flatten(-2)
+        else:
+            k = torch.nn.functional.pad(k, (0, 0, -width % 16, 0))
     return torch.einsum("thrd,khd->hrtk", q, k.view(-1, 4, q.shape[-1])).flatten(0, 1)[..., :width]
 
 
 def combine(weights, v):
     """Reorder the small attention output instead of copying a full matrix of probabilities."""
     scores = weights.unflatten(0, (4, 16))
+    extra = weights.shape[-1] - len(v)
+    if extra:
+        front = len(v) % 64
+        v = torch.cat((v[:front], v.new_zeros((extra, v.size(1))), v[front:]))
+    if len(v) % 2 and len(v) >= 32_000 and weights.shape[1] in (160, 512) and v.stride() == (1280, 1):
+        try:
+            from .mimo_odd_pv import odd_pv
+        except ImportError:
+            pass
+        else:
+            return odd_pv(weights, v).permute(2, 0, 1, 3).reshape(weights.shape[1], -1)
     out = torch.einsum("hrtk,khd->hrtd", scores, v.view(-1, 4, 128))
     return out.permute(2, 0, 1, 3).reshape(weights.shape[1], -1)

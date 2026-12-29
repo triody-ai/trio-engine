@@ -82,8 +82,16 @@ def test_causal_prefill_matches_bf16(q, n, monkeypatch):
         key = kv[:, :768]
         expected = torch.einsum("thrd,khd->hrtk", x.view(q, 4, 16, 192), key.view(-1, 4, 192))
         scores = mimo_global.project(x.view(q, 4, 16, 192), key)
-        assert scores.stride(1) == (n + 7) // 8 * 8
+        pad = -n % (8 if n % 2 else 16)
+        assert scores.stride(1) == n + pad
+        if n % 2 == 0:
+            scores = scores.as_strided((64, q, n + pad), scores.stride())[..., pad:]
         assert torch.equal(expected.flatten(0, 1).view(torch.int16), scores.view(torch.int16))
+        monkeypatch.setenv("TRIO_REFERENCE_KERNELS", "1")
+        ref = mimo._attend(x, kv, spec(), mask, None)
+        monkeypatch.delenv("TRIO_REFERENCE_KERNELS")
+        actual = mimo._attend(x, kv, spec(), mask, None)
+        assert torch.equal(ref.view(torch.uint8), actual.view(torch.uint8))
 
 
 def test_reference_fallback_when_nvrtc_is_missing(monkeypatch):
