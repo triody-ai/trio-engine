@@ -8,10 +8,9 @@ The nine global layers retain the full prefix.
 
 [The standalone kernel](https://github.com/triody-ai/trio-engine/pull/80)
 used 32-position pages. Compact KV in the capacity test uses four positions
-per page. The two chunk sizes also take different dispatch paths. Test both
-on shuffled pages. Compare with the dense operator and include the split
-reduction in each timing. Check causal masking, every sampled head against
-FP32, and effects on whole-model logits separately. Keep decode fixed.
+per page. The initial screen below ruled out that online reduction because
+it changed downstream synthetic logits. Subsequent tests use the original
+BF16 attention output as the target, including rounding in intermediate steps.
 
 ## Current implementation
 
@@ -19,8 +18,16 @@ Use one CUDA block with 1,024 threads per score row. Preserve the BF16
 rounding after scaling, then reproduce the large-row FP32 reduction order
 of [PyTorch 2.14.0](https://github.com/pytorch/pytorch/blob/v2.14.0/aten/src/ATen/native/cuda/SoftMax.cu).
 Compute visibility from the causal suffix. Write BF16 probabilities back
-in place. The QK and PV products keep their original shapes. The kernel
-never drops an older key or approximates the normalization.
+in place. The kernel includes the entire history and masks future keys.
+
+For the two live chunk sizes with at least 32,000 keys, physically pad
+the key count to a multiple of eight for QK. On odd widths, also pair
+each eight input features with eight zeros. This retains the product
+grouping observed on the pinned stack. The softmax uses the original
+logical row length and emulates the alignment of each unpadded row for
+FP32 summation. PV multiplies only the original columns and transposes
+the output. Transposing the probabilities would move up to 32 GiB per
+layer for one preview chunk.
 
 This path targets SM103, torch 2.14.0+cu130, 64 BF16 heads, 192 key channels,
 128 to 512 query positions, and 16,384 to 524,288 keys. Other cases,
@@ -29,6 +36,41 @@ original operator. The CUDA wheel supplies the optional NVRTC bindings.
 The loader uses a private PyTorch API, so the version check is intentional.
 An unavailable compiler or module loader leaves the scores untouched and
 uses the original PyTorch path. A launch error propagates to the caller.
+
+## Layout experiments
+
+[Single-layer checks](layouts.jsonl) include random values at seed 831
+and cancellation stress at seed 1729. Each measured pair alternates
+execution order over five samples. The checks and timings below come
+from separate experiments on the same target stack.
+
+* `even` compares each element after QK, softmax and PV with and without
+  aligned QK writes on even key counts. All 54 cases matched. On 512
+  queries and 524,118 keys the median layer time fell from 125.47 ms to
+  101.62 ms. In [the paired decoder check](pitch.jsonl), the full-window
+  turn fell from 3,059 ms to 2,832 ms. Odd widths were a control.
+* `pv` compares contraction output order across 32 cases. Variant 0
+  requests query-major output directly, 1 transposes the result after
+  einsum and 2 does the same with bmm. All matched. With 512 queries
+  and 471,689 keys, variant 1 lowered temporary peak allocation from
+  30.92 GB to 16.78 MB and PV time from 64.03 ms to 30.15 ms. In
+  [the paired decoder check](transpose.jsonl), times fell from 3,414 ms
+  to 3,001 ms at 90% of the window and from 2,788 ms to 2,391 ms at capacity.
+* `shift` compares QK, softmax and PV at 60 widths, chunk sizes and
+  seeds, including odd key counts. The three mismatch counts were zero
+  for every case. With 512 queries and 471,689 keys, median layer time
+  fell from 119.10 ms to 76.42 ms. The [decoder check](shift.jsonl)
+  holds single-token decode fixed between `q1` and `candidate`.
+  At 90%, the turn fell from 2,214 ms to 1,738 ms. At capacity, an even
+  width, it rose from 1,464 ms to 1,471 ms. The separate `baseline`
+  entry has a different decode path.
+
+These are single warm decoder pairs on synthetic inputs. Each run
+checked all 152,576 logits at each sampled position. Compare variants
+within each run. Differences between runs also include the other
+optimizations described below.
+
+## Earlier normalization experiments
 
 [Direct normalization checks](normalization.jsonl) span 22 key counts and
 four input distributions. In this screen, nv used scalar stores and mode1
