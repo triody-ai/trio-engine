@@ -114,35 +114,48 @@ def _project(
     Up=None,
     UpScale=None,
     UpOut=None,
+    Parts=None,
 ):
     group = tl.program_id(1)
-    expert = tl.load(Experts + group).to(tl.int64)
+    expert = tl.load(Experts + group // PARTS).to(tl.int64)
     if expert >= 256:
         return
-    order = Order + group * 32
-    narrow = tl.load(order + 16) == pairs
-    for trim in tl.static_range(2):
-        if narrow == trim:
-            m = tl.arange(0, 32 >> trim)
+    if Parts is not None:
+        if tl.load(Parts + expert) != PARTS:
+            return
+    # One 64-row group shares a weight tile. Split-K gate/up needs two
+    # accumulators per output, so give each half-group its own CTA.
+    ROWS: tl.constexpr = 64 // PARTS
+    order = Order + group * ROWS
+    if PARTS == 2 and tl.load(order) == pairs:
+        return
+    trims = (tl.load(order + 16) == pairs).to(tl.int32)
+    if PARTS == 1:
+        trims += (tl.load(order + 32) == pairs).to(tl.int32)
+    for trim in tl.static_range(3 if PARTS == 1 else 2):
+        if trims == trim:
+            m = tl.arange(0, ROWS >> trim)
             pair = tl.load(order + m)
             column = tl.program_id(0)
             n = column * BN + tl.arange(0, BN)
             valid = pair < pairs
             # Preserve the cuBLAS reduction order for the expert's whole routed population.
             for part in tl.static_range(PARTS):
-                acc = tl.zeros((BN, 32 >> trim), tl.float32)
+                acc = tl.zeros((BN, ROWS >> trim), tl.float32)
                 if Up is not None:
-                    up_acc = tl.zeros((BN, 32 >> trim), tl.float32)
+                    up_acc = tl.zeros((BN, ROWS >> trim), tl.float32)
                 for tile in range(0, K // PARTS, 128):
                     base = tile + part * (K // PARTS)
                     k = base + tl.arange(0, 128)
                     row = pair // 8 if Up is not None else pair
                     x = tl.load(X + row[:, None] * K + k[None, :], mask=valid[:, None], other=0.0)
                     w = W.load([expert.to(tl.int32), column * BN, base // 8]).reshape(BN, 16)
-                    ix = expert * SS + n[:, None] * (K // 32) + base // 32 + tl.arange(0, 4)[None, :]
                     if Up is not None:
+                        ix = expert * SS + (base // 128 * N + n[:, None]) * 4 + tl.arange(0, 4)[None, :]
                         u = Up.load([expert.to(tl.int32), column * BN, base // 8]).reshape(BN, 16)
                         up_acc = tl.dot(_unpack(u, tl.load(UpScale + ix), BN, 128), tl.trans(x), up_acc)
+                    else:
+                        ix = expert * SS + n[:, None] * (K // 32) + base // 32 + tl.arange(0, 4)[None, :]
                     acc = tl.dot(_unpack(w, tl.load(Scale + ix), BN, 128), tl.trans(x), acc)
                 if part == 0:
                     a0 = acc
@@ -169,13 +182,13 @@ def _combine(P, Mix, Out, D: tl.constexpr, T: tl.constexpr, B: tl.constexpr):
 
 
 @triton.jit
-def _prefix(Ids, Start, Half, M, K: tl.constexpr, B: tl.constexpr):
+def _prefix(Ids, Start, Parts, M, K: tl.constexpr, B: tl.constexpr):
     i = tl.arange(0, K)
     ids = tl.load(Ids + i, mask=i < M, other=0).to(tl.int32)
     cnt = tl.histogram(ids, 256, mask=(i < M) & (ids >= 0) & (ids < 256))
     # This split is checked against the installed cuBLAS at bind, before any live input.
     split = (cnt <= 8) | (cnt == 16) | ((cnt >= 32) & (cnt <= 40)) | ((cnt >= 49) & (cnt <= 56)) | (cnt == 64)
-    tl.store(Half + tl.arange(0, 256), split.to(tl.int32))
+    tl.store(Parts + tl.arange(0, 256), tl.where(cnt == 0, 0, 1 + split.to(tl.int32)))
     padded = (cnt + B - 1) // B * B
     tl.store(Start + tl.arange(0, 256), tl.cumsum(padded, 0) - padded)
 
@@ -200,10 +213,27 @@ def _align_prefill(ids, block):
     n = (m + 256 * (block - 1)) // block
     order = torch.full((n * block,), m, **kwargs)
     experts = torch.full((n,), 256, **kwargs)
-    half = torch.zeros(257, **kwargs)
-    _prefix[(1,)](ids, start, half, m, triton.next_power_of_2(m), block, num_warps=8)
+    parts = torch.empty_like(start)
+    _prefix[(1,)](ids, start, parts, m, triton.next_power_of_2(m), block, num_warps=8)
     _scatter[(triton.cdiv(m, 512),)](ids, start, order, experts, m, block, 512)
-    return order, experts, half
+    return order, experts, parts
+
+
+@triton.jit
+def _pack_scales(Gate, Up, Out, Parts, SS: tl.constexpr):
+    # Each 128-wide K tile reads four adjacent E8M0 bytes per output
+    # column. Put those quartets next to each other across columns.
+    expert = tl.program_id(1)
+    if tl.load(Parts + expert) == 0:
+        return
+    row = tl.program_id(0) * 64 + tl.arange(0, 64)
+    src = tl.where(tl.program_id(2) == 0, Gate, Up)
+    src += expert.to(tl.int64) * SS
+    v = tl.load(src + row[:, None] * 128 + tl.arange(0, 128)[None, :])
+    dst = Out + (expert + tl.program_id(2) * 256) * 2048 * 128
+    group = tl.arange(0, 32)
+    ix = (group[:, None, None] * 2048 + row[None, :, None]) * 4 + tl.arange(0, 4)[None, None, :]
+    tl.store(dst + ix, tl.trans(v.reshape(64, 32, 4), 1, 0, 2))
 
 
 def direct(x, ids, mix, weights):
@@ -213,8 +243,12 @@ def direct(x, ids, mix, weights):
     mix = mix.gather(1, perm)
     (gate, gs), (up, us), (down, ds) = weights
     pairs = ids.numel()
-    order, experts, half = _align_prefill(ids, 32)
-    mask = half[experts].bool()
+    order, experts, parts = _align_prefill(ids, 64)
+
+    # Only gate/up benefit. Keep the checkpoint layout shared with decode.
+    packed = torch.empty((2, 256, 32, 2048, 4), device=x.device, dtype=torch.uint8)
+    _pack_scales[(32, 256, 2)](gs, us, packed, parts, gs.stride(0), num_warps=4)
+    gs, us = packed.unbind()
 
     def matrix(w, columns):
         return TensorDescriptor.from_tensor(w.view(torch.int32), [1, columns, 16])
@@ -223,30 +257,31 @@ def direct(x, ids, mix, weights):
     u = torch.empty_like(g)
     gw, uw = matrix(gate, 128), matrix(up, 128)
     # Gate and up use 128-column tiles. Down uses 256. Both produce 16 tiles.
-    grid = (16, len(experts))
-    for parts, selected in ((1, torch.where(mask, 256, experts)), (2, torch.where(mask, experts, 256))):
-        _project[grid](
+    for count in (1, 2):
+        _project[(16, count * len(experts))](
             x,
             gw,
             gs,
             order,
-            selected,
+            experts,
             g,
             pairs,
             2048,
             4096,
             gs.stride(0),
             128,
-            parts,
+            count,
             uw,
             us,
             u,
+            parts,
             num_warps=4,
             num_stages=3,
         )
+    del packed, gs, us
     h = torch.nn.functional.silu(g, inplace=True) * u
     y = x.new_empty((pairs, 4096))
-    _project[grid](
+    _project[(16, len(experts))](
         h, matrix(down, 256), ds, order, experts, y, pairs, 4096, 2048, ds.stride(0), 256, 1, num_warps=4, num_stages=3
     )
     out = torch.empty_like(x)
