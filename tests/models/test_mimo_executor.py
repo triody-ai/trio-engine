@@ -10,7 +10,7 @@ from tokenizers.models import WordLevel
 
 from support.mimo import checkpoint, run
 from trio_engine.mimo import build
-from trio_engine.mimo_live import NativeExecutor
+from trio_engine.mimo_live import NativeExecutor, Turn
 
 
 @pytest.fixture
@@ -39,6 +39,64 @@ def worker(tmp_path):
         yield executor
     finally:
         executor.shutdown()
+
+
+def test_project_long_history_keeps_attachment_order_and_identity(worker):
+    model = worker.model
+    prefix = [3, 7] * 16384
+    ids = prefix + [51, 50, 9, 51]
+    media = {"image": [[19, 20]], "audio": [[8], [8]]}
+    keys = {"image": ["screen"], "audio": ["voice", "voice"]}
+    first = model.next_id
+    expected = prefix + [first, first + 1, first + 2, 9, first]
+    for encoded in (3, 0):
+        turn = Turn()
+        assert model.project(ids, media, keys, turn, len(expected)) == expected
+        assert turn.stats["encoded_positions"] == encoded
+        assert turn.spans == [
+            (len(prefix), range(first, first + 1), "audio", [8]),
+            (len(prefix) + 1, range(first + 1, first + 3), "image", [19, 20]),
+            (len(prefix) + 4, range(first, first + 1), "audio", [8]),
+        ]
+    assert ids == prefix + [51, 50, 9, 51]
+    with pytest.raises(ValueError, match="live context exhausted"):
+        model.project(ids, media, keys, Turn(), len(expected) - 1)
+
+
+def test_project_validates_before_encoding_and_owns_text(worker):
+    model = worker.model
+    ids = [7, 3] * 1024
+    tokens = model.project(ids, {}, {}, Turn(), len(ids))
+    assert tokens == ids and tokens is not ids
+    media = {"image": [[19]]}
+    keys = {"image": ["screen"]}
+    for prompt, error in (
+        ([50, 50, -1], "prompt token"),
+        ([50, model.c["vocab_size"]], "prompt token"),
+        ([50] * 1024, "placeholder"),
+        ([50, 51], "placeholder"),
+        (ids, "placeholder"),
+    ):
+        turn = Turn()
+        with pytest.raises(ValueError, match=error):
+            model.project(prompt, media, keys, turn, 256)
+        assert not turn.spans and not turn.held and not model.identities
+
+
+def test_project_preserves_custom_sequence_and_token_behavior(worker):
+    class Prompt(list):
+        def index(self, *args):
+            raise AssertionError("only built-in lists support the fast path")
+
+    class Token(int):
+        __hash__ = None
+
+    model = worker.model
+    turn = Turn()
+    tokens = model.project(Prompt([1, 50, 2]), {"image": [[19]]}, {"image": ["screen"]}, turn, 3)
+    assert tokens == [1, turn.spans[0][1].start, 2]
+    with pytest.raises(TypeError, match="unhashable"):
+        model.project([Token(7)], {}, {}, Turn(), 1)
 
 
 def test_retained_exact_prefix_and_media_identity(worker, tmp_path):
