@@ -114,6 +114,21 @@ def _use_global_prefill(spec, q, width, sink):
     )
 
 
+def _global_pv(n):
+    from ..kernels.mimo_decode import even_pv, odd_pv
+
+    # Only the newly validated 60–64 Ki band needs this extra guard.
+    # The reduction order was calibrated with the default cuBLAS backend.
+    if 61441 <= n < 65534 and (
+        os.environ.get("TORCH_BLAS_PREFER_CUBLASLT")
+        or torch.backends.cuda.preferred_blas_library().name not in ("Cublas", "Default")
+    ):
+        return None
+    if n % 2:
+        return odd_pv if 16385 <= n <= 32767 or 61441 <= n <= 524287 else None
+    return even_pv if n % 8 and (32490 <= n <= 32766 or 61442 <= n <= 524286) else None
+
+
 def _attend(q, kv, spec, mask, sink, *, bounded=False):
     """Broadcast each KV head over its own query group. The sink is a logit with value zero."""
     groups, dim = spec.groups, spec.dim
@@ -309,9 +324,12 @@ def _decode_layers(c, device, dtype, weights, *, views=None):
     if not views:
         return {}
     try:
-        from ..kernels.mimo_decode import decode
+        from ..kernels.mimo_decode import _combine, decode
+        from ..kernels.mimo_fused import bind
     except ImportError:
         return {}
+
+    decode = bind(device, views, decode, _combine)
     return {i: (decode, matrices) for i, matrices in views.items()}
 
 
@@ -534,6 +552,8 @@ class MiMo(Stepper):
     def bind(self, b: Binding):
         if self.manifest.kv_page_bytes > b.arena.chunk_bytes:
             raise ValueError("MiMo KV page exceeds one arena chunk, reduce tokens_per_page")
+        # A rebind can disable capture or change the arena backing the weights.
+        self.windows = None
         self.device = b.device
         self.weights = _load(self.path, b.arena, self.c, self.specs, self.dtype)
         self.table = _table(b.device)
@@ -639,14 +659,11 @@ class MiMo(Stepper):
         else:
             layer[slots] = current
             if self.decoders and len(q) == 1 and not spec.window and spec.kv == 1280:
-                from ..kernels.mimo_decode import even_pv, gather, odd_pv, project
+                from ..kernels.mimo_decode import gather, project
 
                 address = rows[0][1]
                 n = address[0].numel()
-                if n % 2:
-                    product = odd_pv if 16385 <= n <= 32767 or 65535 <= n <= 524287 else None
-                else:
-                    product = even_pv if n % 8 and (32490 <= n <= 32766 or 65534 <= n <= 524286) else None
+                product = _global_pv(n)
                 use_pv = (
                     product is not None
                     and (spec.heads, spec.groups, spec.dim, spec.value_dim) == (64, 4, 192, 128)

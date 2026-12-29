@@ -267,7 +267,10 @@ def test_single_row_window_runs_keep_exact_logits_after_wrap_and_reuse(tmp_path,
     bind = MiMo.bind
 
     def with_runs(model, binding):
+        # A previous arena's captures must not survive an eager CPU binding.
+        model.windows = object()
         bind(model, binding)
+        assert model.windows is None
         with monkeypatch.context() as ctx:
             ctx.setattr(graph, "Captured", Replay)
             ctx.setattr(torch.cuda, "graph_pool_handle", lambda: None)

@@ -36,6 +36,24 @@ def _combine(X, MIX, OUT, N: tl.constexpr):
     tl.store(OUT + i, acc)
 
 
+def _expert_projection(hidden, matrices, ids, scratch, down=False):
+    w, scale = matrices
+    size = scratch.shape[1]
+    out = []
+    for start in (0, 4):
+        _unpack[(size // 2048, 4)](
+            w, scale, ids[:, start:], scratch, w.stride(0), scale.stride(0), size, 1024, num_warps=2
+        )
+        if down:
+            y = torch.bmm(scratch.view(4, 4096, 2048), hidden[start : start + 4, :, None])
+            out.append(y.squeeze(-1))
+        else:
+            # Wider GEMVs select a different accumulation order on SM103.
+            for pair in scratch.split(2):
+                out.append(F.linear(hidden, pair.view(4096, 4096)).view(2, 2048))
+    return torch.cat(out)
+
+
 def decode(x, ids, mix, weights):
     """Eight selected experts, processed in ascending expert order like the reference."""
     ids, order = ids.sort()
@@ -44,21 +62,7 @@ def decode(x, ids, mix, weights):
     scratch = x.new_empty((4, 2048 * 4096))
 
     def project(hidden, matrices, down=False):
-        w, scale = matrices
-        size = scratch.shape[1]
-        out = []
-        for start in (0, 4):
-            _unpack[(size // 2048, 4)](
-                w, scale, ids[:, start:], scratch, w.stride(0), scale.stride(0), size, 1024, num_warps=2
-            )
-            if down:
-                y = torch.bmm(scratch.view(4, 4096, 2048), hidden[start : start + 4, :, None])
-                out.append(y.squeeze(-1))
-            else:
-                # Wider GEMVs select a different accumulation order on SM103.
-                for pair in scratch.split(2):
-                    out.append(F.linear(hidden, pair.view(4096, 4096)).view(2, 2048))
-        return torch.cat(out)
+        return _expert_projection(hidden, matrices, ids, scratch, down)
 
     gate, up, down = weights
     y = project(F.silu(project(x, gate)) * project(x, up), down, down=True)
