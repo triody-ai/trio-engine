@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import threading
+import wave
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +14,7 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocket
 
 from trio_engine.mimo import Conversation, Live, application
-from trio_engine.models.mimo_input import ANSWER, AUDIO, END, IMAGE, MODEL, Prompt, fragment, picture
+from trio_engine.models.mimo_input import ANSWER, AUDIO, END, IMAGE, MODEL, Prompt, fragment, picture, projection
 
 BEGIN = "<|im_start|>user\n"
 
@@ -121,6 +122,61 @@ def test_silent_then_speech_then_resume(engine):
         ws.send_json({"type": "finish", "input_id": 2})
         assert ws.receive_json()["type"] == "done"
         assert ws.receive()["code"] == 1000
+
+
+def test_project_exact_history_and_socket_local_references(engine):
+    http, worker = engine
+    photo = {"type": "image_url", "image_url": jpeg()}
+    ref = {"type": "media_ref", "index": 0}
+
+    def cut(i, *parts):
+        return dict(start(*parts, max_tokens=4), type="project", input_id=i)
+
+    with http.websocket_connect("/v1/duplex") as ws:
+        for i, parts in enumerate(([photo, text("temporary")], [ref, text("new")])):
+            ws.send_json(cut(i, *parts))
+            assert ws.receive_json()["output_remaining"] == 4
+            assert ws.receive_json()["text"] == "你好"
+            assert ws.receive_json()["type"] == "paused"
+        old, current = worker.calls
+        assert current[0] == BEGIN + IMAGE + "new" + END + ANSWER
+        assert old[1]["image"][0] is current[1]["image"][0]
+        assert old[2] == current[2]
+        with http.websocket_connect("/v1/duplex") as other:
+            other.send_json(cut(0, ref))
+            assert other.receive_json()["type"] == "error"
+        ws.send_json(cut(1, ref))
+        assert ws.receive_json()["type"] == "error"
+
+
+def test_long_projection_resamples_each_new_slice_once_and_enforces_model_limits():
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as f:
+        f.setparams((1, 2, 16000, 0, "NONE", ""))
+        f.writeframes(bytes(8000))
+    clip = {"type": "input_audio", "input_audio": {"format": "wav", "data": base64.b64encode(buf.getvalue()).decode()}}
+    calls = []
+
+    def resample(samples, *, orig_sr):
+        calls.append((len(samples), orig_sr))
+        return samples.repeat(3)[::2]
+
+    first = projection(start(clip), (), resample)
+    ref = {"type": "media_ref", "index": 0}
+    prompt = projection(start(*([text("frame"), ref] * 199), clip), first.items, resample)
+    assert calls == [(4000, 16000)] * 2
+    assert prompt.items[0] is first.items[0]
+    assert prompt.items[0].value[1] == 24000
+    assert prompt.items[-1].key == first.items[0].key
+    assert prompt.text.count(AUDIO) == 200
+    tokenizer = SimpleNamespace(encode=lambda s, **kw: SimpleNamespace(ids=list(s)))
+    assert Live(None, tokenizer, 262144).count(prompt) == len(prompt.text) + 200
+    with pytest.raises(ValueError, match="too many media"):
+        Live(None, tokenizer, 32768).count(prompt)
+    with pytest.raises(ValueError, match="too many new attachments"):
+        projection(start(*([clip] * 129)), (), resample)
+    with pytest.raises(ValueError):
+        fragment(start(ref), True, False)
 
 
 def test_interruption_discards_unpublished_tail(engine):
@@ -502,12 +558,12 @@ def test_cli_serves_the_pinned_model_on_only_the_requested_devices(tmp_path, mon
 
     monkeypatch.setattr(mimo, "build", build)
     monkeypatch.setattr(front, "serve", serve)
-    cli.main(["serve", str(path), "--device", "cuda:1,cuda:2", "--memory", "0.88", "--enforce-eager"])
+    cli.main(["serve", str(path), "--device", "cuda:1", "--memory", "0.88", "--enforce-eager"])
     assert seen == [
         (
             str(path),
-            "1,2",
-            dict(tp=2, batch_tokens=4096, memory=0.88, context=32768, sessions=2, eager=True, api_key="test-key"),
+            "1",
+            dict(tp=1, batch_tokens=512, memory=0.88, context=32768, sessions=1, eager=True, api_key="test-key"),
         )
     ]
     assert os.environ["CUDA_VISIBLE_DEVICES"] == "4,5"

@@ -1,4 +1,4 @@
-"""CPU contract tests for Trio's optional V1 MXFP4 execution path."""
+"""Contract tests for the external V1 MXFP4 baseline."""
 
 import asyncio
 import base64
@@ -11,9 +11,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from bench.baselines.mimo_vllm import MimoExecutor
 from PIL import Image
-
-from trio_engine.models.mimo_executor import MimoExecutor
 
 
 def delta(text, ids, finish=None, cached=128):
@@ -146,7 +145,7 @@ def test_worker_timestamps_survive_coalescing_and_exclude_consumer_delay(launch,
     executor = launch()
     # Distinct clocks. Only the engine core knows how far apart its tokens were.
     now = 5.0
-    monkeypatch.setattr("trio_engine.models.mimo_executor.perf_counter", lambda: now)
+    monkeypatch.setattr("bench.baselines.mimo_vllm.perf_counter", lambda: now)
 
     async def generate(rendered, params, request_id):
         nonlocal now

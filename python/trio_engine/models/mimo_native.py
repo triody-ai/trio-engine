@@ -401,7 +401,9 @@ class Config:
 
 
 class MiMo(Stepper):
-    def __init__(self, path, max_num_batched_tokens=512, *, dtype=torch.float32, tokens_per_page=4, compact_kv=False):
+    def __init__(
+        self, path, max_num_batched_tokens=512, *, dtype=torch.float32, tokens_per_page=4, compact_kv=False, eager=False
+    ):
         if dtype not in (torch.float32, torch.bfloat16, torch.float16) or tokens_per_page <= 0:
             raise ValueError("expected floating point MiMo KV pages")
         self.path = Path(path)
@@ -446,6 +448,7 @@ class MiMo(Stepper):
         self.tpp = tokens_per_page
         # K and V have different widths, and SWA has twice as many KV heads.
         self.compact_kv = compact_kv
+        self.eager = eager
         local = [s for s in self.specs if compact_kv and s.window]
         self.width = sum(spec.kv for spec in self.specs if not (compact_kv and spec.window))
         if compact_kv and (not local or not self.width):
@@ -471,7 +474,7 @@ class MiMo(Stepper):
         self.table = _table(b.device)
         views = _projection_views(self.c, b.device, self.dtype, self.weights)
         self.decoders = _decode_layers(self.c, b.device, self.dtype, self.weights, views=views)
-        self.expert_graphs = _capture_experts(self.decoders, self.weights, self.c, self.table)
+        self.expert_graphs = {} if self.eager else _capture_experts(self.decoders, self.weights, self.c, self.table)
         self.prefillers = _prefill_layers(self.c, b.device, self.dtype, self.weights, views=views)
         self.rope = select("rope", b.device)
         self.norm = select("rms_norm", b.device)
