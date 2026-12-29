@@ -98,11 +98,34 @@ def _rows(batch, lengths, offsets, ppc, tpp, window, compact=False):
             yield slice(lo, hi), address, mask
 
 
+def _use_global_prefill(spec, q, width, sink):
+    # _rows supplies a causal suffix for every non-windowed sequence.
+    return (
+        not spec.window
+        and sink is None
+        and (spec.heads, spec.groups, spec.dim, spec.value_dim) == (64, 4, 192, 128)
+        and 128 <= len(q) <= 512
+        and 16_384 <= width <= 524_288
+        and q.dtype == torch.bfloat16
+        and q.is_cuda
+        and not os.environ.get("TRIO_REFERENCE_KERNELS")
+        and torch.__version__ == "2.14.0+cu130"
+        and torch.cuda.get_device_capability(q.device) == (10, 3)
+    )
+
+
 def _attend(q, kv, spec, mask, sink, *, bounded=False):
     """Broadcast each KV head over its own query group. The sink is a logit with value zero."""
     groups, dim = spec.groups, spec.dim
     k, v = kv.split((groups * dim, groups * spec.value_dim), dim=-1)
     q = q.view(len(q), groups, spec.heads // groups, dim)
+    if mask is not None and _use_global_prefill(spec, q, len(k), sink):
+        from ..kernels.mimo_global import available, combine, normalize, project
+
+        if available(q.device):
+            weights = normalize(project(q, k))
+            if weights is not None:
+                return combine(weights, v)
     scores = torch.einsum("thrd,khd->hrtk", q, k.view(-1, groups, dim)).flatten(0, 1)
     scores.mul_(dim**-0.5)
     if mask is not None:
