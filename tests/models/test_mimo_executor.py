@@ -10,7 +10,7 @@ from tokenizers.models import WordLevel
 
 from support.mimo import checkpoint, run
 from trio_engine.mimo import build
-from trio_engine.mimo_live import NativeExecutor
+from trio_engine.mimo_live import NativeExecutor, Turn
 
 
 @pytest.fixture
@@ -39,6 +39,28 @@ def worker(tmp_path):
         yield executor
     finally:
         executor.shutdown()
+
+
+def test_project_long_history_keeps_attachment_order_and_identity(worker):
+    model = worker.model
+    prefix = [3, 7] * 16384
+    ids = prefix + [51, 50, 9, 51]
+    media = {"image": [[19, 20]], "audio": [[8], [8]]}
+    keys = {"image": ["screen"], "audio": ["voice", "voice"]}
+    first = model.next_id
+    expected = prefix + [first, first + 1, first + 2, 9, first]
+    for encoded in (3, 0):
+        turn = Turn()
+        assert model.project(ids, media, keys, turn, len(expected)) == expected
+        assert turn.stats["encoded_positions"] == encoded
+        assert turn.spans == [
+            (len(prefix), range(first, first + 1), "audio", [8]),
+            (len(prefix) + 1, range(first + 1, first + 3), "image", [19, 20]),
+            (len(prefix) + 4, range(first, first + 1), "audio", [8]),
+        ]
+    assert ids == prefix + [51, 50, 9, 51]
+    with pytest.raises(ValueError, match="live context exhausted"):
+        model.project(ids, media, keys, Turn(), len(expected) - 1)
 
 
 def test_retained_exact_prefix_and_media_identity(worker, tmp_path):
