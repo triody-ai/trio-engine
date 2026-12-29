@@ -103,6 +103,25 @@ def test_no_external_worker(monkeypatch):
         native(Path("/missing"), 8192)
 
 
+@pytest.mark.parametrize(
+    "context,kwargs,expected", [(32768, {}, 512), (32768, {"batch": 1024}, 1024), (256, {"batch": 1024}, 256)]
+)
+def test_batch_limit(monkeypatch, context, kwargs, expected):
+    def worker(path, tok, encoder, **options):
+        return SimpleNamespace(backend="native", model=SimpleNamespace(encode=encoder), **options)
+
+    tok = SimpleNamespace(from_file=lambda path: object())
+    monkeypatch.setitem(sys.modules, "tokenizers", SimpleNamespace(Tokenizer=tok))
+    monkeypatch.setitem(sys.modules, "trio_engine.mimo_live", SimpleNamespace(NativeExecutor=worker))
+    monkeypatch.setitem(sys.modules, "trio_engine.models.mimo_media", SimpleNamespace(Encoders=lambda path: object()))
+    assert native(Path("/missing"), context, **kwargs).batch == expected
+
+
+def test_invalid_batch_limit():
+    with pytest.raises(ValueError, match="batch must be positive"):
+        native(Path("/missing"), 32768, batch=0)
+
+
 def test_media_roles_and_page_accounting():
     parts = [("template", "#"), ("developer", "d"), ("user", "<|image_pad|>"), ("computer", "done")]
     text = "".join(p for _, p in parts)
