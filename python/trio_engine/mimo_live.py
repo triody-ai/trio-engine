@@ -111,21 +111,52 @@ class ProjectedMiMo(MiMo):
     @torch.inference_mode()
     def project(self, ids, media, keys, turn, limit):
         turn.stats.update(encoded_images=0, encoded_clips=0, encoded_positions=0)
-        if not ids or any(t < 0 or t >= self.c["vocab_size"] for t in ids):
+        plain = type(ids) is list and type(media) is dict
+        if plain:
+            vocab = self.c["vocab_size"]
+            for t in ids:
+                if type(t) is not int or t < 0 or t >= vocab:
+                    plain = False
+                    break
+        if not ids or (not plain and any(t < 0 or t >= self.c["vocab_size"] for t in ids)):
             raise ValueError("invalid MiMo prompt token")
         if set(media) != set(keys) or set(media) - set(self.pads.values()):
             raise ValueError("invalid MiMo media")
+
+        # Find the few media positions in C and copy text in runs. For custom
+        # sequences or token types retain the original count and dict lookups.
+        locations = []
         for pad, kind in self.pads.items():
-            n = ids.count(pad)
-            if n != len(media.get(kind, ())) or n != len(keys.get(kind, ())):
+            if plain and kind in media:
+                expected = len(media[kind])
+                start = n = 0
+                # One extra match proves a mismatch, even on a pad-only prompt.
+                while n <= expected:
+                    try:
+                        pos = ids.index(pad, start)
+                    except ValueError:
+                        break
+                    locations.append((pos, pad))
+                    start = pos + 1
+                    n += 1
+            else:
+                n = ids.count(pad)
+                expected = len(media.get(kind, ()))
+            if n != expected or n != len(keys.get(kind, ())):
                 raise ValueError("MiMo media placeholder count mismatch")
+
         cursor = dict.fromkeys(self.pads.values(), 0)
         tokens = []
-        for t in ids:
+        start = 0
+        locations.sort()
+        for pos, t in locations if plain else enumerate(ids):
             kind = self.pads.get(t)
             if kind is None:
                 tokens.append(t)
                 continue
+            if plain:
+                tokens.extend(ids[start:pos])
+                start = pos + 1
             i = cursor[kind]
             cursor[kind] += 1
             value = media[kind][i]
@@ -134,6 +165,8 @@ class ProjectedMiMo(MiMo):
             tokens.extend(span)
             if len(tokens) > limit:
                 raise ValueError("live context exhausted")
+        if plain:
+            tokens.extend(ids[start:])
         if len(tokens) > limit:
             raise ValueError("live context exhausted")
         return tokens
