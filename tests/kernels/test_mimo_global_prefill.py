@@ -255,3 +255,54 @@ def test_fused_pv_matches_probabilities_and_output(growth, q, n):
     run = trial.layer(q, n)
     run("A")
     run("E")
+
+
+@pytest.mark.parametrize("q,n", [(512, 550), (512, 551), (305, 543), (336, 516)])
+def test_causal_block_maxima(growth, q, n):
+    import mimo_global_max as trial
+
+    pitch = n + (-n % (8 if n % 2 else 16) if q == 512 else 0)
+    storage = torch.full((2, q, pitch), 4096, dtype=torch.bfloat16)
+    lead = pitch - n if n % 2 == 0 else 0
+    logical = storage[..., lead : lead + n]
+    logical.fill_(-1536)
+    logical[..., -1] = torch.nan
+    future = torch.arange(n) > torch.arange(n - q, n)[:, None]
+    logical.masked_fill_(future, 32768)
+    scores = trial.logical(storage[..., :n])
+    assert scores.data_ptr() == logical.data_ptr()
+    tiles = torch.arange(0, n, 128)
+    visible = torch.arange(n - q, n)[:, None] >= tiles
+    part = torch.where(visible, -1536, -torch.inf).bfloat16().repeat(2, 1)
+    trial.check_max(scores, part)
+    part[0, -1] = 0
+    with pytest.raises(AssertionError):
+        trial.check_max(scores, part)
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q,n", [(512, 32006), (512, 32007), (305, 32015), (336, 32004)])
+def test_qk_block_max_matches_native(growth, q, n):
+    import mimo_global_max as trial
+
+    run = trial.layer(q, n)
+    run("A")
+    run("F")
+
+
+@pytest.mark.parametrize("total", [471859, 524288])
+def test_block_maxima_match_native_pitch_on_live_shapes(growth, total):
+    import mimo_global_max as trial
+
+    rows = list(growth.replay(total))[-8:]
+    shapes = list(growth.shapes(rows))
+    assert len(shapes) == 14 and sum(q == 512 for q, _ in shapes) == 7
+    for q, n in shapes:
+        x = torch.empty((q, 13568), dtype=torch.bfloat16, device="meta")[:, :12288].view(q, 4, 16, 192)
+        k = x.new_empty((n, 1280))[:, :768]
+        raw = trial.op.project(x, k)
+        scores = trial.logical(raw)
+        pad = -n % (8 if n % 2 else 16) if q == 512 and n % 8 else 0
+        assert scores.shape == (64, q, n)
+        assert scores.stride() == (q * (n + pad), n + pad, 1)
+        assert scores.storage_offset() == (0 if n % 2 else pad)

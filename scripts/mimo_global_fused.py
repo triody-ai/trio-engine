@@ -32,7 +32,7 @@ def source():
 
 
 @functools.cache
-def compile_stats(device):
+def compile_stats(device, src=None):
     from cuda.bindings import nvrtc
     from torch.cuda._utils import _cuda_load_module
 
@@ -42,7 +42,7 @@ def compile_stats(device):
         return value
 
     with torch.cuda.device(device):
-        prog = checked(*nvrtc.nvrtcCreateProgram(source().encode(), b"stats.cu", 0, [], []))
+        prog = checked(*nvrtc.nvrtcCreateProgram((src or source()).encode(), b"stats.cu", 0, [], []))
         try:
             checked(*nvrtc.nvrtcCompileProgram(prog, 1, [b"--gpu-architecture=sm_103"]))
             binary = bytes(checked(*nvrtc.nvrtcGetCUBINSize(prog)))
@@ -133,7 +133,7 @@ def shapes(rows):
                 yield 512, k
 
 
-def turns(seed, path):
+def turns(seed, path, *, project_max=None):
     import mimo_kv_bench as bench
 
     from trio_engine.kernels import mimo_odd_pv
@@ -144,7 +144,7 @@ def turns(seed, path):
     pages, state = bench.allocate(model)
     for total in (471859, 524288):
         rows = list(replay(total))[-8:]
-        run = session(bench, model, pages, state, rows, fused=fused)
+        run = session(bench, model, pages, state, rows, fused=project_max or fused)
         widths = [k for _, k in shapes(rows) for _ in range(9)]
         original = mimo_odd_pv.odd_pv
 
@@ -158,10 +158,10 @@ def turns(seed, path):
 
             with patch.object(mimo_odd_pv, "odd_pv", record):
                 result = run(arm)
-            assert calls == (widths if arm == "A" else [])
+            assert calls == ([] if arm == "E" else widths)
             return result
 
-        measure(seed, total, "session", "AE", checked)
+        measure(seed, total, "session", "AF" if project_max else "AE", checked)
 
 
 @torch.inference_mode()

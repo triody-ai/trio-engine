@@ -124,14 +124,18 @@ def variant(x, k, v, arm):
     return op.combine(op.normalize(op.project(x, k)), v)
 
 
-def layers(rows):
+def shapes(rows):
     for row in rows:
         widths = [(512, row.k - row.q - 512 * j) for j in reversed(range(row.full))]
         if row.q >= 128:
             widths.append((row.q, row.k))
-        for q, n in widths:
-            arms = "ACD" if q == 512 else "AB"
-            yield (q, n), arms, layer(q, n, arms)
+        yield from widths
+
+
+def layers(rows):
+    for q, n in shapes(rows):
+        arms = "ACD" if q == 512 else "AB"
+        yield (q, n), arms, layer(q, n, arms)
 
 
 def layer(q, n, arms):
@@ -187,8 +191,8 @@ def session(bench, model, pages, state, rows, *, fused=None):
                 else:
                     assert mask is not None and native._use_global_prefill(spec, x, len(kv), sink)
                     hits[1 + int(len(x) == 512)] += 1
-                    if arm == "E" and len(x) == 512 and len(kv) % 2:
-                        replaced.append(len(kv))
+                    if arm == "F" or (arm == "E" and len(x) == 512 and len(kv) % 2):
+                        replaced.append((len(x), len(kv)))
                         return fused(x.view(len(x), 4, 16, 192), *kv.split((768, 512), -1))
                     if arm in "BCD" and (len(x) < 512 or arm != "B"):
                         k, v = kv.split((768, 512), -1)
@@ -221,9 +225,11 @@ def session(bench, model, pages, state, rows, *, fused=None):
             elapsed = (time.perf_counter() - start) * 1000
             peak = torch.cuda.max_memory_allocated()
         assert hits == [9, 63, 63] and len(logits) == 39
-        if arm == "E":
-            widths = [s.start + 512 for s in requests if len(s.tokens) == 512 and s.start % 2]
-            assert replaced == [width for width in widths for _ in range(9)] and replaced
+        if arm in "EF":
+            issued = [(len(s.tokens), s.start + len(s.tokens)) for s in requests if len(s.tokens) >= 128]
+            if arm == "E":
+                issued = [(q, n) for q, n in issued if q == 512 and n % 2]
+            assert replaced == [shape for shape in issued for _ in range(9)] and replaced
         assert normalized + len(replaced) == (189 if arm in "CD" else 126)
         values = torch.stack(logits).flatten(1)
         assert torch.isfinite(values).all() and values.argmax(1).tolist() == [t for t in tokens if t is not None]

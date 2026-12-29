@@ -1,0 +1,81 @@
+# Collect causal maxima while writing global QK
+
+In the earlier synthetic 512 + 160 profile, normalization was the
+largest single prefill operator at 90% and capacity. Those measurements
+do not cover the [growing fixture](growth.md). The new experiment has
+offline compiler and layout checks only.
+
+A runs #90. F replaces the QK projection and the first scan in the
+normalizer. Every tile of 128 keys writes one raw BF16 maximum per
+query row. The maximum excludes future positions, padding and NaNs.
+Raw scores retain NaNs. The next kernel masks the original scores and
+reduces the tile maxima, then keeps A's ordered FP32 sum, probability
+writeback and PV. This tests a different hypothesis from [E](fused.md),
+which changes PV and skips the probability writeback. Production and
+the earlier comparisons retain their dispatch.
+
+| Last eight turns ending at | Eligible chunks | Q × K share | Extra peak for maxima | Logical traffic removed |
+|---:|---:|---:|---:|---:|
+| 471859 | 14 / 15 | 98.43% | 241.50 MB | 2965.86 GB |
+| 524288 | 14 / 15 | 98.43% | 268.37 MB | 3297.26 GB |
+
+Only the Q89 chunk retains the short fallback. The traffic model counts
+12 bytes per score in A and 10 in F, plus four bytes per tile maximum
+to write and read it. Sum `64 × 9 × Q × (2K − 4 ceil(K / 128))` over the
+eligible chunks. The full score allocation remains. The estimate excludes
+query packing, padding, mask writes, extra key reads, caches and the cost
+of replacing the original GEMM. Actual HBM traffic and latency are unknown.
+
+## Alignment and ordering
+
+A and F both return a strided view. Before normalization, even padded
+rows begin at `pitch − K`. For Q512 the only nonzero offsets here are
+10 at K = 468598, 469110, 469622 and 12 at 522676. Odd padded rows
+start at zero. All shorter eligible tails keep pitch K, including odd
+strides. F uses 64-bit score offsets and masks the final row tile.
+
+For Q512 with odd K, A expands every eight products with eight zeros.
+F inserts those zeros in registers. Shorter odd tails originally call
+einsum with 192 features. F assumes groups of eight for those tails
+and sixteen for even K. Different GEMM choices can invalidate this
+assumption. Two large opposing products and a moving unit probe test
+group boundaries at every shape. The benchmark stops on the first
+mismatch, before reporting any time for that shape.
+
+## Verification
+
+Offline, Triton 3.8.0 with ptxas 13.3 compiled the 28 eligible QK
+argument sets for SM103a into five distinct binaries. The assembler
+reported 124–128 registers per thread and no QK spills. NVRTC 13.0
+compiled the normalization kernel for SM103. Compilation does not
+establish numerical equivalence or a speedup.
+
+Use B300, PyTorch 2.14.0+cu130, Triton 3.8.0 and CUDA 13 bindings.
+Keep assertions enabled and TRIO_REFERENCE_KERNELS unset.
+
+```sh
+PYTHONPATH=python python -m pytest -q tests/kernels/test_mimo_global_prefill.py
+PYTHONPATH=python python scripts/mimo_global_max.py
+```
+
+The layer sweep checks raw BF16 scores, every masked tile maximum,
+probability bits, zeros at future positions and PV output. It includes
+cancellation, a NaN in the last key, then fresh random inputs. These
+untimed checks hold two score tensors simultaneously. Timing includes
+query packing, QK, normalization and PV. Seeds 831 and 1729 each use one
+warm-up and five alternating pairs per shape. JSON records give CUDA
+milliseconds and incremental peak allocated bytes.
+
+For the native session, assemble [the #88 checkout](tails.md#repeat-the-comparison)
+through the `git apply` step. This command repeats the layer checks
+before loading synthetic weights.
+
+```sh
+PYTHONPATH="$tmp/python:$tmp/scripts" python scripts/mimo_global_max.py --turn "$MODEL_DIR"
+```
+
+The session requires the ordered 126 F calls in place of 126 A
+normalizations. Both arms must run the original odd-width PV on the
+same 9 or 54 full-chunk calls. All 39 finite logits vectors and greedy
+IDs must match. Session timing uses synchronized wall milliseconds and
+absolute peak allocation, as in [the four-arm replay](growth.md#reproduce).

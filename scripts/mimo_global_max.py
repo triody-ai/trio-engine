@@ -1,0 +1,158 @@
+"""Compare native MiMo global prefill against block maxima captured during QK."""
+
+import argparse
+import functools
+import gc
+
+import torch
+from mimo_global_fused import compile_stats, turns
+from mimo_global_growth import measure, replay, shapes
+from mimo_global_live_bench import SPEC
+from mimo_global_tail_bench import combine as require_odd_pv
+from mimo_global_tail_bench import exact
+
+from trio_engine.kernels import mimo_global as op
+from trio_engine.models import mimo_native as native
+
+
+@functools.cache
+def source():
+    # Only replace the first score read. Preserve causal writes, lane order and probability rounding.
+    src = op._SOURCE
+    start = src.index("    float m = -__int_as_float")
+    stop = src.index("    m = scaled(narrow(row_max(m)))")
+    signature = "int k, int q, int pitch"
+    assert src.count(signature) == 1 and start < stop
+    src = (
+        src[:start]
+        + """    float m = -__int_as_float(0x7f800000);
+    int tiles = (k + 127) / 128;
+    for (int j=t; j<tiles; j+=256) m = fmaxf(m,widen(partials[blockIdx.x*tiles+j]));
+"""
+        + src[stop:]
+    )
+    return src.replace(signature, signature + ", const B *partials")
+
+
+def normalize(scores, part):
+    h, q, n = scores.shape
+    pitch = scores.stride(1)
+    assert scores.stride() == (q * pitch, pitch, 1) and scores.data_ptr() % 8 == 0
+    assert part.shape == (h * q, (n + 127) // 128) and part.is_contiguous()
+    kernel = compile_stats(scores.device, source())
+    kernel(grid=(h * q, 1, 1), block=(256, 1, 1), args=[scores, n, q, pitch, part])
+    return scores if n % 2 else scores.as_strided((h, q, pitch), scores.stride())
+
+
+def combine(weights, v):
+    if weights.shape[1] in (160, 512) and len(v) % 2:
+        return require_odd_pv(weights, v)
+    return op.combine(weights, v)
+
+
+def attend(x, k, v):
+    from mimo_global_qk import project
+
+    return combine(normalize(*project(x, k)), v)
+
+
+def logical(s):
+    # For even padded K the first scores are at a positive offset before normalization.
+    n, pitch = s.size(2), s.stride(1)
+    if n % 2 or n == pitch:
+        return s
+    return s.as_strided((*s.shape[:2], pitch), s.stride())[..., pitch - n :]
+
+
+def check_max(raw, part):
+    # Bound diagnostic scratch independently of the 64-head allocation.
+    h, q, n = raw.shape
+    mask = torch.ones((q, q), dtype=torch.bool, device=raw.device).triu_(1)
+    for scores, maxima in zip(raw.split(4), part.view(h, q, -1).split(4), strict=True):
+        x = torch.nn.functional.pad(scores, (0, -n % 128), value=-torch.inf)
+        x[..., n - q : n].masked_fill_(mask, -torch.inf)
+        x.masked_fill_(x.isnan(), -torch.inf)
+        exact(x.unflatten(-1, (-1, 128)).amax(-1), maxima)
+
+
+def check(x, k, v):
+    from mimo_global_qk import project
+
+    raw = op.project(x, k)
+    trial, part = project(x, k)
+    assert raw.stride() == trial.stride()
+    exact(logical(raw), logical(trial))
+    check_max(logical(raw), part)
+    expected = op.normalize(raw)
+    assert expected is not None
+    weights = normalize(trial, part)
+    exact(expected, weights)
+    q = len(x)
+    future = torch.ones((q, q), dtype=torch.bool, device=x.device).triu_(1)
+    assert not torch.count_nonzero(weights[..., -q:].masked_select(future))
+    y = combine(expected, v)
+    exact(y, combine(weights, v))
+    return y
+
+
+def layer(q, n):
+    x = torch.randn((q, 13568), device="cuda", dtype=torch.bfloat16)[:, :12288].view(q, 4, 16, 192)
+    assert native._use_global_prefill(SPEC, x, n, None)
+    k, v = x.new_empty((n, 1280)).normal_().split((768, 512), -1)
+    x[..., 0] = x[..., 127] = 256
+    k[:, ::192] = 256
+    k[:, 127::192] = -256
+    x[0] = 0
+    # Probe eight- versus sixteen-product MMA groups at every shape.
+    x[1, 0, 0] = 1
+    k[:16, :192] = 0
+    k[:16, 0] = 2**32
+    k[:16, 1] = -(2**32)
+    i = torch.arange(16, device=k.device)
+    k[i, i + 2] = 1
+    k[-1] = torch.nan
+    assert torch.isfinite(check(x, k, v)[:-1]).all()
+    k.normal_()
+    x.normal_()
+    expected = check(x, k, v)
+    assert torch.isfinite(expected).all()
+
+    def run(arm):
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+        start, stop = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        got = attend(x, k, v) if arm == "F" else combine(op.normalize(op.project(x, k)), v)
+        stop.record()
+        stop.synchronize()
+        peak = torch.cuda.max_memory_allocated() - before
+        exact(expected, got)
+        return start.elapsed_time(stop), peak
+
+    return run
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--turn", metavar="MODEL_DIR", help="load #88 synthetic weights after the layer checks")
+    args = parser.parse_args()
+    if not __debug__ or not torch.cuda.is_available() or torch.__version__ != "2.14.0+cu130":
+        parser.error("requires B300, PyTorch 2.14.0+cu130 and enabled assertions")
+    assert torch.cuda.get_device_capability() == (10, 3) and op.available(torch.device("cuda:0"))
+    for seed in (831, 1729):
+        torch.manual_seed(seed)
+        for total in (471859, 524288):
+            for q, n in shapes(list(replay(total))[-8:]):
+                measure(seed, total, (q, n), "AF", layer(q, n))
+        torch.cuda.empty_cache()
+    if args.turn:
+        for seed in (831, 1729):
+            turns(seed, args.turn, project_max=attend)
+            gc.collect()
+            torch.cuda.empty_cache()
+
+
+if __name__ == "__main__":
+    main()

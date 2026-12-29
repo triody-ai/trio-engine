@@ -117,3 +117,6 @@ checkpoint accuracy, media encoding, client operations and scheduling.
 
 [A separate A/E benchmark](fused.md) tests reading odd-width scores
 directly in PV. It leaves the four comparisons above unchanged.
+
+[The A/F benchmark](max.md) instead takes causal block maxima during
+QK and keeps the existing probability writes and PV.
