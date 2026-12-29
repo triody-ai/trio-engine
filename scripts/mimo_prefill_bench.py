@@ -107,11 +107,17 @@ def replay(m, end, layers):
     return result, {"ms": times, "peak": peak, "greedy": result.argmax(1).tolist()}
 
 
-def bench(m, seed, repeats):
-    layers = m.prefillers
-    variants = {"reference": {}, "packed": layers}
-    # Warm the short tail, including the Triton unpack and the last partial group.
-    replay(m, 6546, layers)
+def bench(m, seed, repeats, direct):
+    from trio_engine.kernels.mimo_prefill import prefill
+
+    packed = {i: (prefill, weights) for i, (_, weights) in m.prefillers.items()}
+    variants = {"reference": {}, "packed": packed}
+    if direct:
+        from trio_engine.kernels.mimo_grouped import direct as grouped
+
+        assert all(op is grouped for op, _ in m.prefillers.values()), "grouped prefill is unavailable"
+        variants = {"packed": packed, "direct": m.prefillers}
+    replay(m, 6546, m.prefillers if direct else packed)
     for end in ENDS:
         for i in range(repeats):
             results = {}
@@ -119,7 +125,7 @@ def bench(m, seed, repeats):
                 result, metrics = replay(m, end, variants[name])
                 results[name] = result
                 print(json.dumps(dict(seed=seed, end=end, repeat=i, variant=name, **metrics)), flush=True)
-            a, b = results["reference"], results["packed"]
+            a, b = results.values()
             assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
             print(json.dumps(dict(exact_logits=a.numel())), flush=True)
 
@@ -129,10 +135,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", help="directory containing the MiMo-V2.6-Flash-RL config.json")
     parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--direct", action="store_true", help="compare grouped experts with the packed fallback")
     args = parser.parse_args()
     for seed in (831, 1729):
         model = create(args.path, seed)
-        bench(model, seed, args.repeats)
+        bench(model, seed, args.repeats, args.direct)
         del model
         torch.cuda.empty_cache()
     assert not {"sglang", "vllm"}.intersection(sys.modules)

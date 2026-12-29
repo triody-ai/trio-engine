@@ -254,6 +254,11 @@ def _prefill_layers(c, device, dtype, weights):
         from ..kernels.mimo_prefill import prefill
     except ImportError:
         return {}
+    try:
+        from ..kernels import mimo_grouped
+    except ImportError:
+        mimo_grouped = None
+    project = mimo_grouped.direct if mimo_grouped and mimo_grouped.supported(device) else prefill
     layers = {}
     for i, sparse in enumerate(c["moe_layer_freq"]):
         if sparse:
@@ -265,7 +270,9 @@ def _prefill_layers(c, device, dtype, weights):
                 and gate.is_cuda
                 and all(t.device == gate.device for pair in matrices for t in pair)
             ):
-                layers[i] = (prefill, matrices)
+                aligned = all(w.data_ptr() % 16 == 0 and w.stride(0) % 16 == 0 for w, _ in matrices)
+                same_scale_stride = matrices[0][1].stride(0) == matrices[1][1].stride(0)
+                layers[i] = (project if aligned and same_scale_stride else prefill, matrices)
     return layers
 
 

@@ -76,7 +76,14 @@ def test_prefill_exact(monkeypatch):
     monkeypatch.setenv("TRIO_REFERENCE_KERNELS", "1")
     assert not mimo._prefill_layers(c, dev, torch.bfloat16, w)
     monkeypatch.delenv("TRIO_REFERENCE_KERNELS")
+    from trio_engine.kernels import mimo_grouped, mimo_prefill
+
+    before = torch.cuda.get_rng_state(dev)
     fast = mimo._prefill_layers(c, dev, torch.bfloat16, w)[0]
+    assert torch.equal(before, torch.cuda.get_rng_state(dev))
+    monkeypatch.setattr(mimo_grouped, "_native_unpack", lambda: False)
+    fallback = mimo._prefill_layers(c, dev, torch.bfloat16, w)[0]
+    assert fallback[0] is mimo_prefill.prefill
     for n in (1, 2, 3, 32, 53, 127, 160, 512, 17, 160):
         if n == 17:
             # Force the final experts to span offsets beyond 2 GiB.
@@ -85,6 +92,8 @@ def test_prefill_exact(monkeypatch):
         ref = mimo._mlp(*args)
         actual = mimo._mlp(*args, fast)
         assert torch.isfinite(ref).all() and torch.equal(actual.view(torch.uint8), ref.view(torch.uint8))
+        if n == 17:
+            assert torch.equal(ref, mimo._mlp(*args, fallback))
 
 
 @pytest.mark.skipif(not B300, reason="SM103")
@@ -103,3 +112,25 @@ def test_unpack_all_byte_and_scale_codes():
     )
     ref = (table[w.long()].view(256, -1) * torch.exp2(codes.float() - 127)[:, None]).to(output.dtype)
     torch.testing.assert_close(output.view_as(ref), ref, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.skipif(not B300, reason="SM103")
+@torch.inference_mode()
+def test_grouped_prefill_all_expert_counts():
+    from trio_engine.kernels import mimo_grouped, mimo_prefill
+
+    if not mimo_grouped.supported(torch.device("cuda")):
+        pytest.skip("unsupported cuBLAS reduction or compiler")
+    torch.manual_seed(733)
+    weights = mimo._expert_views(bank(256, 4096, 2048, "cuda"), NAME, 256, 4096, 2048)
+    rows = torch.arange(512, device="cuda")[:, None]
+    cols = torch.arange(8, device="cuda")[None, :]
+    for start in range(1, 513, 8):
+        # Split each route between two distinct experts. Counts cover 1..512
+        # for high-offset weights, including partial tiles and empty experts.
+        ids = cols + torch.where(rows < cols + start, 240, 0)
+        mix = torch.rand(512, 8, device="cuda")
+        x = torch.randn(512, 4096, device="cuda", dtype=torch.bfloat16)
+        ref = mimo_prefill.prefill(x, ids, mix, weights)
+        out = mimo_grouped.direct(x, ids, mix, weights)
+        assert torch.equal(ref.view(torch.uint8), out.view(torch.uint8)), start

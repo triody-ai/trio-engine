@@ -85,3 +85,52 @@ A separate experiment replaced the expert projections with the grouped
 prototype described above. It changed the greedy output on all six
 checks for one seed across these lengths. Those outputs do not qualify
 for the table.
+
+## Direct grouped projection
+
+The next experiment keeps the packed matrices in device memory and
+converts one tile at a time in the projection. The gate and up projections
+share each activation load. Down uses a 256-column tile. The experts keep
+the reference order for the final FP32 mix.
+
+The unsplit prototype failed because the K=4096 linear operation changes
+its reduction order with the number of inputs assigned to an expert.
+On the tested B300, counts 1 to 8, 16, 32 to 40, 49 to 56 and 64 matched
+two equal K=2048 FP32 partial products followed by an FP32 sum. The other
+counts through 512 matched one reduction. The down projection always
+matched one reduction. These choices depend on the backend.
+
+At bind, the direct path requires an SM103 B300, PyTorch 2.14.0+cu130,
+CUDA 13.0, a PTX 9.2 assembler, aligned weights, compatible scale strides
+and the tested math settings. A private generator makes synthetic inputs
+for both projection widths. The check compares cuBLAS outputs for all
+512 counts against the expected reductions. A mismatch keeps the earlier
+packed path. The preflight took 27 ms with warm CUDA libraries and 665 ms
+in a new process, each measured once. Peak allocated during that standalone
+check was 75.76 MB. These timings exclude Triton compilation. Keep math
+settings unchanged after binding.
+
+Run the previous tests and the following paired benchmark on the same
+model configuration. The benchmark asserts the direct path is active.
+
+```sh
+PYTHONPATH=python python scripts/mimo_prefill_bench.py /path/to/MiMo-V2.6-Flash-RL --repeats 3 --direct
+```
+
+[Direct versus packed samples](grouped.jsonl) use two seeds with three
+pairs each per length. Both arms run on the same B300 within each pair.
+Each seed runs packed first, direct first, then packed first. The first
+two synchronized calls sum to the preview latency shown below. The third
+call remains a single-token check. Separate launches can have different
+clocks and warmup states, so compare only within each table.
+
+| End position | Packed median ms (range) | Direct median ms (range) | Ratio |
+|---:|---:|---:|---:|
+| 32,499 | 1312.44 (1303.13 to 1354.64) | 339.70 (339.45 to 339.94) | 3.86× |
+| 163,840 | 1934.46 (1931.82 to 1981.59) | 964.28 (964.12 to 964.37) | 2.01× |
+
+All 5,492,736 logits matched bit for bit. A separate test used 64
+512-row inputs with concentrated routing and unused experts. Every
+per-expert count between one and 512 occurred. All 134,217,728 BF16
+values matched. The check uses synthetic weights. Model quality on a
+real checkpoint has not been measured.
