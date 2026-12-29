@@ -226,9 +226,7 @@ class NativeExecutor:
                 if self.model.paired_prefill and os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "fold4":
                     # The executor steps on a different thread from bind.
                     # cuDNN's plan cache is thread-local.
-                    from .kernels.mimo_online import warm_folded
-
-                    self.pool.submit(warm_folded, self.engine.device).result()
+                    self.pool.submit(self.model.warm_execution_thread).result()
                 torch.cuda.synchronize(self.engine.device)
         except BaseException:
             self.pool.shutdown(wait=True)

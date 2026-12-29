@@ -517,6 +517,12 @@ class MiMo(Stepper):
             restores_prefix=compact_kv,
         )
 
+    def warm_execution_thread(self):
+        """Populate thread-local plans when a live worker steps outside the bind thread."""
+        from ..kernels.mimo_online import warm_folded
+
+        warm_folded(self.device)
+
     def bind(self, b: Binding):
         if self.manifest.kv_page_bytes > b.arena.chunk_bytes:
             raise ValueError("MiMo KV page exceeds one arena chunk, reduce tokens_per_page")
