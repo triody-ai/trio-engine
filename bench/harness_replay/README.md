@@ -106,3 +106,17 @@ a normal stop and no text. `silent_matches` counts these matches.
 `silent_on_action` counts first-sample quiet stops on required actions.
 Check every action against its original DSL and compare the next cut's KV
 reuse and latency. The model still chooses each token by greedy sampling.
+
+## Check pixel grounding independently of replay timing
+
+For [#95](https://github.com/triody-ai/trio-engine/issues/95), capture Taco
+`cf3953d792d179714f877518959f4a6582b96561`. Use the system message from the
+first cut and one 1024×662 image at a time. Start a fresh session for each
+image. Ask for a move and click with temperature zero and a 32-token cap.
+No generated command runs on a device.
+
+Score the two-line answer only after a normal stop. The pointer must land
+inside the blue 60×60 rectangle in the original JPEG. A syntactically valid
+answer can miss every target. Report hits separately from valid outputs.
+The five images share a background and target height, so passing this check
+alone cannot establish accuracy on other desktops.
