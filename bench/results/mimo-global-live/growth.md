@@ -114,3 +114,6 @@ suffix before reading it. It requires 126 successful normalizations for
 A/B or 189 for C/D, nine short fallback calls and byte-identical finite
 logits plus matching greedy IDs at all 39 positions. The benchmark excludes
 checkpoint accuracy, media encoding, client operations and scheduling.
+
+[A separate A/E benchmark](fused.md) tests reading odd-width scores
+directly in PV. It leaves the four comparisons above unchanged.

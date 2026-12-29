@@ -233,3 +233,25 @@ def test_temporal_tile_hides_future_keys(growth, n):
     expected = cols > torch.arange(n - 512, n - 224)[:, None]
     assert torch.equal(torch.isneginf(logical), expected.expand_as(logical))
     assert storage.isnan().sum() == 2 * ((~expected).sum() + 288 * (pitch - n))
+
+
+@pytest.mark.parametrize(
+    "total,widths",
+    [(471859, [470247]), (524288, [520301, 521027, 521539, 522051, 523525, 524037])],
+)
+def test_fused_pv_uses_issued_odd_chunks(growth, total, widths):
+    import mimo_global_fused as trial
+
+    rows = list(growth.replay(total))[-8:]
+    assert list(trial.shapes(rows)) == [(512, k) for k in widths]
+    assert "stats[2*blockIdx.x+1] = sum;" in trial.source()
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q,n", [(160, 32001), (512, 32007)])
+def test_fused_pv_matches_probabilities_and_output(growth, q, n):
+    import mimo_global_fused as trial
+
+    run = trial.layer(q, n)
+    run("A")
+    run("E")

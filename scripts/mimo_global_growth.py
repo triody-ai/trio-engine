@@ -166,7 +166,7 @@ def layer(q, n, arms):
     return run
 
 
-def session(bench, model, pages, state, rows):
+def session(bench, model, pages, state, rows, *, fused=None):
     requests = list(steps(bench, model, pages, state, rows))
     rings = [model.local[divmod(i, model.local.shape[1])] for i in state]
     saved = [r.normal_(std=0.6).clone() for r in rings]
@@ -177,6 +177,7 @@ def session(bench, model, pages, state, rows):
         nonlocal expected
         hits = [0, 0, 0]
         normalized = 0
+        replaced = []
         logits = []
 
         def attention(x, kv, spec, mask, sink, **kwargs):
@@ -186,7 +187,10 @@ def session(bench, model, pages, state, rows):
                 else:
                     assert mask is not None and native._use_global_prefill(spec, x, len(kv), sink)
                     hits[1 + int(len(x) == 512)] += 1
-                    if arm != "A" and (len(x) < 512 or arm != "B"):
+                    if arm == "E" and len(x) == 512 and len(kv) % 2:
+                        replaced.append(len(kv))
+                        return fused(x.view(len(x), 4, 16, 192), *kv.split((768, 512), -1))
+                    if arm in "BCD" and (len(x) < 512 or arm != "B"):
                         k, v = kv.split((768, 512), -1)
                         return variant(x.view(len(x), 4, 16, 192), k, v, arm)
             return attend(x, kv, spec, mask, sink, **kwargs)
@@ -217,7 +221,10 @@ def session(bench, model, pages, state, rows):
             elapsed = (time.perf_counter() - start) * 1000
             peak = torch.cuda.max_memory_allocated()
         assert hits == [9, 63, 63] and len(logits) == 39
-        assert normalized == (126 if arm in "AB" else 189)
+        if arm == "E":
+            widths = [s.start + 512 for s in requests if len(s.tokens) == 512 and s.start % 2]
+            assert replaced == [width for width in widths for _ in range(9)] and replaced
+        assert normalized + len(replaced) == (189 if arm in "CD" else 126)
         values = torch.stack(logits).flatten(1)
         assert torch.isfinite(values).all() and values.argmax(1).tolist() == [t for t in tokens if t is not None]
         if expected is None:
