@@ -541,9 +541,17 @@ def test_live_request_budget_counts_the_sample_in_flight(tmp_path):
 
     with Engine(START, "cpu", memory=32 << 20, overlap=False) as engine:
         engine.add(Feed())
-        engine.add(Append(tmp_path, 64, compact_kv=True))
+        model = Append(tmp_path, 64, compact_kv=True)
+        engine.add(model)
+        graph = pipeline.llm("lm", "encoder", buffer=64)
+        for invalid in (True, 1.5, 0, model.cfg.max_position + 1):
+            with pytest.raises(ValueError):
+                model.check_live_capacity(engine, graph, limit=invalid)
+        with pytest.raises(ValueError):
+            model.check_live_capacity(engine, pipeline.llm("lm"), limit=14)
+        model.check_live_capacity(engine, graph, limit=17)
         sid = engine.open(
-            pipeline.llm("lm", "encoder", buffer=64),
+            graph,
             {"lm": ("tokens", [])},
             {"lm": {"max_new": 6, "eos": [], "temperature": 0.0}},
             on_event=events.append,
@@ -581,7 +589,7 @@ def test_compact_live_preflight(tmp_path, monkeypatch, limit, tpp, chunk, buffer
     config = release_config(tmp_path)
 
     class Encoder(Stepper):
-        manifest = Manifest(name="encoder", stride=buffer, emit=config["hidden_size"] * 4)
+        manifest = Manifest(name="encoder", stride=limit, emit=config["hidden_size"] * 4)
 
         def bind(self, b):
             self.page = b.emit_class

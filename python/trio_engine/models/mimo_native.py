@@ -14,6 +14,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from .. import pipeline
 from ..arena import weight_bytes
 from ..batch import ArBatch
 from ..kernels import select
@@ -337,6 +338,47 @@ class MiMo(Stepper):
             self.local = b.arena.pages(b.state_class, self.local_shape, self.dtype)
         feed = b.arena.named.get("encoder.emit")
         self.feeds = b.arena.pages(feed, (self.c["hidden_size"],), torch.float32) if feed is not None else None
+
+    def check_live_capacity(self, engine, graph: pipeline.Pipeline, *, limit: int) -> int:
+        """Check arena bytes for one serial, snapshot-free stream before the first open.
+
+        Use this graph and the same limit for every inject. Drain the stream before reopening.
+        The buffer covers outstanding media. The encoder stride must cover cumulative media.
+        This check does not reserve memory, enforce future limits or cover GPU workspace.
+        """
+        if not self.compact_kv or type(limit) is not int or not 0 < limit <= self.cfg.max_position:
+            raise ValueError("expected compact MiMo and a valid live context limit")
+        if (
+            engine.next_id != 1
+            or len(engine.arenas) != 1
+            or len(engine.steppers) != 2
+            or engine.steppers[1] is not self
+        ):
+            raise ValueError("check after binding the encoder and decoder in one arena, before opening any session")
+        encoder = engine.steppers[0].manifest
+        if (
+            not encoder.stride
+            or encoder.first
+            or encoder.lookback
+            or encoder.state_pages
+            or encoder.emit_beside
+            or self.feeds is None
+        ):
+            raise ValueError("expected a stateless media encoder")
+        buffer = next((s.buffer for s in graph.inputs if s.name == "media"), 0)
+        if type(buffer) is not int or buffer <= 0 or graph != pipeline.llm("lm", "encoder", buffer=buffer):
+            raise ValueError("expected a live MiMo pipeline with a positive media buffer")
+
+        # Each chunk holds whole pages of just one class. The last partial chunk cannot be shared.
+        arena = engine.arena
+        chunks = arena.chunks - engine.core.free_chunks()
+        chunks += math.ceil(limit / (self.ppc * self.tpp))
+        chunks += math.ceil(self.manifest.state_pages[1] / self.local.shape[1])
+        chunks += math.ceil(buffer / self.feeds.shape[1])
+        needed = chunks * arena.chunk_bytes
+        if needed > arena.nbytes:
+            raise MemoryError(f"live MiMo needs {needed} arena bytes for {limit} positions, got {arena.nbytes}")
+        return needed
 
     def _session_layers(self, steps):
         """Resident pages belong to sessions. A restored prefix is read-only."""

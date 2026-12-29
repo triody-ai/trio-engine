@@ -52,3 +52,32 @@ For independent requests on one live session, pass `request_max_new` to each `En
 The local scheduler replay forced each recorded answer followed by EOS. The 12 cuts in three windows scheduled 20,577 positions. To test a longer stream, we repeated the first window's eight incremental inputs in order, with one text fill to reach each target. The 90% case consumed 3,200 outputs. A cumulative cap of 2,048 cut a 25-position answer down to eight. With a session allowance of 524,288 and individual limits of 1,024 or 2,048 the same stream completed. The full-window case consumed 3,551 outputs and processed 524,287 positions in 4,200 decoder steps. The last two requests initially exceeded the context. The replay explicitly retried with the remaining 1,276 and two positions. This tests scheduling and reproducibility of token order, not whether a model can finish a command in two tokens.
 
 The largest append contained two 672-position previews. With a 1,344-position buffer, one writable session and no frozen snapshot, allow nine additional chunks of 160 encoder pages each. This admitted the next session at 184,025,088,000 arena bytes for 471,859 positions and 185,251,921,920 for 524,288 positions. Eight extra chunks finished the tested streams but refused the next opening. Physical page exhaustion can still interrupt a reply after some tokens were emitted. Validate physical capacity separately and only dispatch complete commands.
+
+## Check a single live stream before opening it
+
+When using native compact MiMo, call `model.check_live_capacity` after binding both steppers and before the first `open`. Pass the same graph to `open`. The example assumes an existing single-device engine, a stateless encoder named `encoder`, and a compact `model`. The encoder must emit one FP32 vector of the decoder's hidden width per media position. Its stride must cover the stream's cumulative media. The buffer only covers outstanding media.
+
+```python
+from trio_engine import pipeline
+
+limit = 524288
+graph = pipeline.llm("lm", "encoder", buffer=1344)
+engine.add(encoder)
+engine.add(model)
+minimum_bytes = model.check_live_capacity(engine, graph, limit=limit)
+events = []
+sid = engine.open(
+    graph,
+    {"lm": ("tokens", [])},
+    {"lm": {"max_new": 25, "eos": [], "temperature": 0.0}},
+    on_event=events.append,
+)
+engine.inject(sid, [3, 5], [], limit=limit, request_max_new=25)
+while engine.step():
+    pass
+engine.abort(sid)
+```
+
+The check counts pinned chunks and rounds global KV, one writable set of local rings and the media buffer up separately to whole chunks. A short arena raises `MemoryError` before any session starts. Retry with a smaller limit or rebuild with more arena bytes. Keep each injection within the checked limit. Run one session at a time, drain and abort it before reopening, and use `inject` without a prefix snapshot. An earlier text snapshot may be evicted or fail to update even if the session itself fits. The check does not reserve pages or enforce future limits. It excludes other streams, GPU workspace and graph pools.
+
+Run `python -m pytest -q tests/models/test_mimo_native.py -k compact_live_preflight`. On the release layout above, 517,120 positions followed by 7,143 text positions and a 25-token reply at 185,225,707,520 bytes previously produced ten outputs and then ran out of pages. The startup check rejects this configuration. At 185,251,921,920 bytes the test completes all 25 outputs, closes the session and completes another with a full media buffer in the final input. This uses the Rust scheduler with synthetic inputs on meta.
