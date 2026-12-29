@@ -160,9 +160,14 @@ def warm(device):
     slab = x.new_zeros((128, 14848))
     _swa[(128,)](slab, x.new_zeros((255, 2560)), x.new_zeros((64,)), x.new_empty((128, 8192)), 128, 64, num_warps=8)
 
+    warm_folded(device)
+
+
+@torch.inference_mode()
+def warm_folded(device):
     if _fold_enabled():
         # cuDNN caches these plans per thread. Use both fixed widths here,
         # before a real request first crosses the full-prefix threshold.
         for n in (768, 1024):
-            frame = x.new_zeros((n, 13568))
-            online(frame[:, :12288].view(n, 64, 192), x.new_zeros((65537 + n, 1280)))
+            frame = torch.zeros((n, 13568), device=device, dtype=torch.bfloat16)
+            online(frame[:, :12288].view(n, 64, 192), frame.new_zeros((65537 + n, 1280)))
