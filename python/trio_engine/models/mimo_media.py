@@ -115,18 +115,37 @@ def _band(length, width, group, device, dtype):
     return mask.repeat_interleave(group, dim=1).unsqueeze(1)
 
 
+def _local_sdpa(query, keys, values, mask, scale, sinks):
+    if sinks is not None:
+        # Each RL head has a learned logit with no value, even when its
+        # window excludes patch zero. A zero K/V adds it only to the
+        # softmax denominator. Never modify the shared window mask.
+        tiles, kv, rows, _ = query.shape
+        group = sinks.numel() // kv
+        bias = sinks.to(query.dtype).view(kv, 1, group).expand(-1, rows // group, -1)
+        tail = bias.reshape(1, kv, rows, 1).expand(tiles, -1, -1, -1)
+        keys, values = (F.pad(t, (0, 0, 0, 1)) for t in (keys, values))
+        mask = torch.cat((mask.expand(-1, kv, -1, -1), tail), dim=-1)
+    return F.scaled_dot_product_attention(query, keys, values, attn_mask=mask, scale=scale)
+
+
 def _screen_attention(q, k, v, scale, width, sinks, band):
     """A single screen. Fold each local KV head's query group into its tile."""
     length, heads, dim = q.shape
     kv = k.shape[1]
     group = heads // kv
-    if width <= 0:
+    if width <= 0 or band is None:
         # Keep the release's full-attention layout. Folding heads into an
         # already long query hurts throughput here. No lengths.tolist() sync.
         query, keys, values = (t.transpose(0, 1)[None] for t in (q, k, v))
         if group > 1:
             keys, values = (t.repeat_interleave(group, dim=1) for t in (keys, values))
-        y = F.scaled_dot_product_attention(query, keys, values, scale=scale)
+        if width > 0:
+            idx = torch.arange(length, device=q.device)
+            mask = q.new_zeros((length, length)).masked_fill_((idx[:, None] - idx).abs() > width, -torch.inf)
+            y = _local_sdpa(query, keys, values, mask[None, None], scale, sinks)
+        else:
+            y = F.scaled_dot_product_attention(query, keys, values, scale=scale)
         return y[0].transpose(0, 1).reshape(length, -1)
 
     # Queries [i, i+W) see only [i-W, i+2W). Unfold returns overlapping
@@ -141,20 +160,7 @@ def _screen_attention(q, k, v, scale, width, sinks, band):
 
     keys, values = windows(k), windows(v)
     mask = band(length, width, group, q.device, q.dtype)
-    if sinks is None:
-        result = F.scaled_dot_product_attention(query, keys, values, attn_mask=mask, scale=scale)
-    else:
-        # Unlike the language layers, vision adds a bias to the first
-        # real key. Only the first two tiles can see it, through row W.
-        n = min(2, len(query))
-        first = mask[:n].expand(-1, kv, -1, -1).clone()
-        bias = sinks.view(kv, 1, group).expand(-1, width, -1).reshape(kv, -1)
-        for i in range(n):
-            first[i, :, :, (1 - i) * width] += bias
-        result = F.scaled_dot_product_attention(query[:n], keys[:n], values[:n], attn_mask=first, scale=scale)
-        if n < len(query):
-            tail = F.scaled_dot_product_attention(query[n:], keys[n:], values[n:], attn_mask=mask[n:], scale=scale)
-            result = torch.cat((result, tail))
+    result = _local_sdpa(query, keys, values, mask, scale, sinks)
     return result.reshape(-1, kv, width, group, dim).transpose(1, 2).reshape(-1, heads * dim)[:length]
 
 
@@ -180,10 +186,14 @@ class _ScreenAttention(torch.nn.Module):
         return self.proj(_screen_attention(q, k, v, self.scale, width, self.sinks, self.band))
 
 
-def _tile_vision(visual, source):
+def _tile_vision(visual, source, *, tiled=True):
     # A resolution change replaces the mask. Cache no image-dependent data.
-    band = lru_cache(maxsize=1)(_band)
+    band = lru_cache(maxsize=1)(_band) if tiled else None
     for block in visual.blocks:
+        # The generic HF forward adds the sink to patch zero, so local
+        # attention needs the RL correction even when tiling is disabled.
+        if not tiled and block.attn.sinks is None:
+            continue
         block.attn = _ScreenAttention(block.attn, source._apply_rotary_pos_emb_vision, band).eval()
 
 
@@ -199,8 +209,7 @@ class Encoders:
         files = {index[name] for name in towers.state_dict()}
         self.towers = _load(towers, path, files, device, dtype)
         self.tiled = not os.environ.get("TRIO_REFERENCE_KERNELS") and os.getenv("TRIO_MIMO_TILED_VISION", "1") == "1"
-        if self.tiled:
-            _tile_vision(self.towers.visual, source)
+        _tile_vision(self.towers.visual, source, tiled=self.tiled)
         audio = path / "audio_tokenizer"
         codec = source.MiMoAudioTokenizer(source.MiMoAudioTokenizerConfig(**loader.config(audio)))
         self.codec = _load(codec, audio, ["model.safetensors"], device, dtype)
