@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -252,7 +253,7 @@ def _expert_views(weights, name, count, hidden, middle):
     return tuple(projections)
 
 
-def _prefill_layers(c, device, dtype, weights):
+def _projection_views(c, device, dtype, weights):
     if (
         device.type != "cuda"
         or dtype != torch.bfloat16
@@ -264,15 +265,6 @@ def _prefill_layers(c, device, dtype, weights):
         or torch.cuda.get_device_capability(device) != (10, 3)
     ):
         return {}
-    try:
-        from ..kernels.mimo_prefill import prefill
-    except ImportError:
-        return {}
-    try:
-        from ..kernels import mimo_grouped
-    except ImportError:
-        mimo_grouped = None
-    project = mimo_grouped.direct if mimo_grouped and mimo_grouped.supported(device) else prefill
     layers = {}
     for i, sparse in enumerate(c["moe_layer_freq"]):
         if sparse:
@@ -284,13 +276,45 @@ def _prefill_layers(c, device, dtype, weights):
                 and gate.is_cuda
                 and all(t.device == gate.device for pair in matrices for t in pair)
             ):
-                aligned = all(w.data_ptr() % 16 == 0 and w.stride(0) % 16 == 0 for w, _ in matrices)
-                same_scale_stride = matrices[0][1].stride(0) == matrices[1][1].stride(0)
-                layers[i] = (project if aligned and same_scale_stride else prefill, matrices)
+                layers[i] = matrices
     return layers
 
 
-def _mlp(x, weights, name, c, table, *, prefill=None):
+def _decode_layers(c, device, dtype, weights, *, views=None):
+    if views is None:
+        views = _projection_views(c, device, dtype, weights)
+    if not views:
+        return {}
+    try:
+        from ..kernels.mimo_decode import decode
+    except ImportError:
+        return {}
+    return {i: (decode, matrices) for i, matrices in views.items()}
+
+
+def _prefill_layers(c, device, dtype, weights, *, views=None):
+    if views is None:
+        views = _projection_views(c, device, dtype, weights)
+    if not views:
+        return {}
+    try:
+        from ..kernels.mimo_prefill import prefill
+    except ImportError:
+        return {}
+    try:
+        from ..kernels import mimo_grouped
+    except ImportError:
+        mimo_grouped = None
+    project = mimo_grouped.direct if mimo_grouped and mimo_grouped.supported(device) else prefill
+    layers = {}
+    for i, matrices in views.items():
+        aligned = all(w.data_ptr() % 16 == 0 and w.stride(0) % 16 == 0 for w, _ in matrices)
+        same_scale_stride = matrices[0][1].stride(0) == matrices[1][1].stride(0)
+        layers[i] = (project if aligned and same_scale_stride else prefill, matrices)
+    return layers
+
+
+def _mlp(x, weights, name, c, table, decoder=None, *, prefill=None):
     if name + "gate.weight" not in weights:
         return _swiglu(x, weights, name, table)
     top = c["num_experts_per_tok"]
@@ -302,6 +326,9 @@ def _mlp(x, weights, name, c, table, *, prefill=None):
         mix = mix / (mix.sum(-1, keepdim=True) + 1e-20)
     if c.get("routed_scaling_factor") is not None:
         mix *= c["routed_scaling_factor"]
+    if decoder is not None and len(x) == 1:
+        decode, matrices = decoder
+        return decode(x, ids, mix, matrices)
     if prefill is not None and 2 <= len(x) <= 512:
         project, matrices = prefill
         return project(x, ids, mix, matrices)
@@ -320,6 +347,28 @@ def _mlp(x, weights, name, c, table, *, prefill=None):
             out.index_add_(0, indices, y * factors[span])
             offset += count
     return out.to(x.dtype)
+
+
+@torch.inference_mode()
+def _capture_experts(decoders, weights, c, table):
+    """Capture in layer order for serial replay on the binding's worker.
+
+    A step consumes each output before replaying the next graph. Concurrent
+    calls on a single stepper would race on both the pool and input buffer.
+    """
+    if not decoders:
+        return {}
+    from ..graph import Captured
+
+    pool = torch.cuda.graph_pool_handle()
+    x = torch.zeros((1, c["hidden_size"]), device=table.device, dtype=torch.bfloat16)
+    graphs = {}
+    for i, decoder in decoders.items():
+        run = partial(_mlp, weights=weights, name=f"model.layers.{i}.mlp.", c=c, table=table, decoder=decoder)
+        graphs[i] = Captured(run, (x,), pool)
+    # Finish Captured's initial replay before handing off to a worker stream.
+    torch.cuda.synchronize(table.device)
+    return graphs
 
 
 @dataclass(frozen=True)
@@ -369,6 +418,8 @@ class MiMo(Stepper):
         self.cfg = Config(c["max_position_embeddings"], (c["eos_token_id"],))
         self.dtype = dtype
         self.prefillers = {}
+        self.decoders = {}
+        self.expert_graphs = {}
         self.tpp = tokens_per_page
         # K and V have different widths, and SWA has twice as many KV heads.
         self.compact_kv = compact_kv
@@ -395,7 +446,10 @@ class MiMo(Stepper):
         self.device = b.device
         self.weights = _load(self.path, b.arena, self.c, self.specs, self.dtype)
         self.table = _table(b.device)
-        self.prefillers = _prefill_layers(self.c, self.device, self.dtype, self.weights)
+        views = _projection_views(self.c, b.device, self.dtype, self.weights)
+        self.decoders = _decode_layers(self.c, b.device, self.dtype, self.weights, views=views)
+        self.expert_graphs = _capture_experts(self.decoders, self.weights, self.c, self.table)
+        self.prefillers = _prefill_layers(self.c, b.device, self.dtype, self.weights, views=views)
         self.rope = select("rope", b.device)
         self.norm = select("rms_norm", b.device)
         pages = b.arena.pages(b.kv_class, (self.tpp, self.width), self.dtype)
@@ -487,10 +541,37 @@ class MiMo(Stepper):
                 result.append(_attend(q[span], kv, spec, mask, sink))
         else:
             layer[slots] = current
-            result = [
-                _attend(q[span], layer[address], spec, mask, sink, bounded=self.compact_kv)
-                for span, address, mask in rows
-            ]
+            if self.decoders and len(q) == 1 and not spec.window and spec.kv == 1280:
+                from ..kernels.mimo_decode import even_pv, gather, odd_pv, project
+
+                address = rows[0][1]
+                n = address[0].numel()
+                if n % 2:
+                    product = odd_pv if 16385 <= n <= 32767 or 65535 <= n <= 524287 else None
+                else:
+                    product = even_pv if n % 8 and (32490 <= n <= 32766 or 65534 <= n <= 524286) else None
+                use_pv = (
+                    product is not None
+                    and (spec.heads, spec.groups, spec.dim, spec.value_dim) == (64, 4, 192, 128)
+                    and sink is None
+                    and torch.__version__ == "2.14.0+cu130"
+                    and torch.version.cuda == "13.0"
+                    and torch.cuda.get_device_name(q.device).startswith("NVIDIA B300")
+                    and not torch.are_deterministic_algorithms_enabled()
+                    and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+                    and not os.environ.get("CUBLAS_WORKSPACE_CONFIG")
+                )
+                if use_pv:
+                    scores, values = project(q, layer, address)
+                    weights = F.softmax(scores.mul_(spec.dim**-0.5), dim=-1, dtype=torch.float32).to(q.dtype)
+                    result = [product(weights, values)]
+                else:
+                    result = [_attend(q, gather(layer, address), spec, None, sink)]
+            else:
+                result = [
+                    _attend(q[span], layer[address], spec, mask, sink, bounded=self.compact_kv)
+                    for span, address, mask in rows
+                ]
         return F.linear(torch.cat(result), self.weights[name + "o_proj.weight"])
 
     @torch.inference_mode()
@@ -511,6 +592,13 @@ class MiMo(Stepper):
             s: list(_rows(batch, lengths, offsets, self.ppc, self.tpp, s.window, self.compact_kv))
             for s in set(self.specs)
         }
+        if self.decoders and len(x) == 1:
+            # _rows bounds the inner two indices with modulo. Validate the
+            # chunk IDs once before handing the shared addresses to Triton.
+            for spec, spans in rows.items():
+                if not spec.window and spec.kv == 1280:
+                    chunk = spans[0][1][0]
+                    torch._assert_async(((chunk >= 0) & (chunk < len(self.layers[0]))).all())
         angles = {s: s.angles(batch.positions) for s in rows}
         eps = self.c["layernorm_epsilon"]
         layers = self._session_layers(steps) if self.compact_kv else self.layers
@@ -519,7 +607,14 @@ class MiMo(Stepper):
             h = self.norm(x, w[name + "input_layernorm.weight"], eps)
             x = x + self._attention(h, slots, layer, spec, name + "self_attn.", rows[spec], angles[spec])
             h = self.norm(x, w[name + "post_attention_layernorm.weight"], eps)
-            x = x + _mlp(h, w, name + "mlp.", self.c, self.table, prefill=self.prefillers.get(i))
+            if len(h) == 1 and i in self.expert_graphs:
+                graph = self.expert_graphs[i]
+                graph.inputs[0].copy_(h)
+                x = x + graph()
+            else:
+                x = x + _mlp(
+                    h, w, name + "mlp.", self.c, self.table, self.decoders.get(i), prefill=self.prefillers.get(i)
+                )
         if not batch.sampling.rows:
             return None
         h = self.norm(x[batch.logits_idx], w["model.norm.weight"], eps)
