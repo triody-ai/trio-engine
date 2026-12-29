@@ -134,3 +134,19 @@ def test_grouped_prefill_all_expert_counts():
         ref = mimo_prefill.prefill(x, ids, mix, weights)
         out = mimo_grouped.direct(x, ids, mix, weights)
         assert torch.equal(ref.view(torch.uint8), out.view(torch.uint8)), start
+
+
+@pytest.mark.skipif(not B300, reason="SM103")
+def test_gate_scale_tiles_preserve_bytes_and_skip_unused_experts():
+    from trio_engine.kernels.mimo_grouped import _pack_scales
+
+    # Even a row-contiguous scale bank may begin on an odd address.
+    stride = 2048 * 128 + 1
+    raw = torch.randint(0, 256, (2, 3, stride), dtype=torch.uint8, device="cuda")
+    scales = raw[:, :, 1:].view(2, 3, 2048, 128)
+    parts = torch.tensor([1, 0, 2], dtype=torch.int32, device="cuda")
+    out = torch.full((2, 256, 32, 2048, 4), 99, dtype=torch.uint8, device="cuda")
+    _pack_scales[(32, 3, 2)](scales[0], scales[1], out, parts, stride, num_warps=4)
+    expected = scales.reshape(2, 3, 2048, 32, 4).transpose(2, 3)
+    assert torch.equal(out[:, (0, 2)], expected[:, (0, 2)])
+    assert (out[:, 1] == 99).all()

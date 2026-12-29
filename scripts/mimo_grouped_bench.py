@@ -61,6 +61,9 @@ def measure(ops, cases, weights, repeats):
                 assert torch.equal(target[i].view(torch.uint8), y.view(torch.uint8)), (name, i)
         if target is None:
             target = outputs
+    for _ in range(3):
+        for op in ops.values():
+            run(op, cases, weights)
     torch.cuda.synchronize()
     for step in range(repeats):
         for name in ops if step % 2 == 0 else reversed(ops):
@@ -83,7 +86,7 @@ def profile(op, cases, weights):
         torch.cuda.synchronize()
     kernels = [
         e.device_time_total
-        for e in prof.events()
+        for e in sorted(prof.events(), key=lambda e: e.time_range.start)
         if e.name == "_project" and e.device_type == torch.autograd.DeviceType.CUDA
     ]
     assert len(kernels) == 3 * len(cases), len(kernels)
@@ -102,14 +105,21 @@ def main():
     assert all(op.supported(torch.device("cuda")) for op in ops.values())
     torch.set_num_threads(1)
     cases = json.loads(args.routes.read_text()) if args.routes else [(0, q, None) for q in (160, 512, 1024)]
+    print(json.dumps(dict(gpu=torch.cuda.get_device_name(), torch=torch.__version__)), flush=True)
     for seed in (831, 1729):
         torch.manual_seed(seed)
         weights = bank()
         for q in sorted({x[1] for x in cases}):
             rows = [inputs(q, counts) for _, n, counts in cases if n == q]
             stats = measure(ops, rows, weights, args.repeats)
-            times = {name: profile(op, rows, weights) for name, op in ops.items()}
-            print(json.dumps(dict(seed=seed, q=q, layers=len(rows), project_us=times, **stats)), flush=True)
+            times = {name: [] for name in ops}
+            for step in range(3):
+                for name in ops if step % 2 == 0 else reversed(ops):
+                    times[name].append(profile(ops[name], rows, weights))
+            active = sum(ids.unique().numel() for _, ids, _ in rows)
+            print(
+                json.dumps(dict(seed=seed, q=q, layers=len(rows), active=active, project_us=times, **stats)), flush=True
+            )
 
 
 if __name__ == "__main__":
