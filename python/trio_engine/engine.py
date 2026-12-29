@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import logging
+import operator
 import queue
 import sys
 import threading
@@ -423,6 +424,10 @@ class Engine:
         Only mark a public text prefix. The scheduler compares every token,
         rounds down to whole KV pages and keeps logits on the private suffix.
         """
+        # cache_prefix takes a Rust usize. Convert before inject can enqueue any input.
+        prefix = operator.index(prefix)
+        if not 0 <= prefix <= 2 * sys.maxsize + 1:
+            raise OverflowError("live prefix does not fit usize")
         with self.wake:
             self.core.inject(session, "media", tokens, media, limit, prefill_only, condition, request_max_new)
             reused = self.core.cache_prefix(session, prefix)
