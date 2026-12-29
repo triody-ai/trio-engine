@@ -58,6 +58,18 @@ D U butterfly(U x,U l){
   asm("prmt.b32 %0, %1,%2,%3;" : "=r"(d) : "r"(b),"r"(c),"r"(t));
   return d;
 }
+D Four swap(Four x,U l){
+  if(l&1)x={x.b,x.a,x.d,x.c};
+  if(l&2)x={x.c,x.d,x.a,x.b};
+  return x;
+}
+D Four transposed(Four x,U l){
+  x=swap(x,l);
+  asm("shfl.sync.bfly.b32 %0,%0,1,31,0xffffffff;":"+r"(x.b));
+  asm("shfl.sync.bfly.b32 %0,%0,2,31,0xffffffff;":"+r"(x.c));
+  asm("shfl.sync.bfly.b32 %0,%0,3,31,0xffffffff;":"+r"(x.d));
+  return swap(x,l);
+}
 template<int K,int P>
 D void gemv(const U* W,const B* S,const U* X,const Index* ids,BF* out,float* tmp){
   static_assert(K==4096 || K==2048);
@@ -71,16 +83,24 @@ D void gemv(const U* W,const B* S,const U* X,const Index* ids,BF* out,float* tmp
   W+=offset/4+row*(K/8);S+=offset+row*(K/32);
   X+=K==2048?slot*(K/2):0;
   Acc acc={};
-  #pragma unroll 4
-  for(int it=0;it<64;++it){
-    U k=p*64+it;
-    U u=W[k*4+l],v=W[K+k*4+l];
-    U a=S[k],b2=S[K/4+k];
-    {u=butterfly(u,l);v=butterfly(v,l);}
-    Four a0=decode(u,a),a1=decode(v,b2),x;
-    x={X[k*16+l],X[k*16+l+4],X[k*16+l+8],X[k*16+l+12]};
-    step(acc,a0.a,a1.a,a0.b,a1.b,x.a,x.b);
-    step(acc,a0.c,a1.c,a0.d,a1.d,x.c,x.d);
+  #pragma unroll 1
+  for(int it=0;it<K/(128*P);++it){
+    U j=p*16+it;
+    Four a0=reinterpret_cast<const Four*>(W)[j*4+l];
+    Four a1=reinterpret_cast<const Four*>(W+K)[j*4+l];
+    U s0=reinterpret_cast<const U*>(S)[j];
+    U s1=reinterpret_cast<const U*>(S+K/4)[j];
+    a0=transposed(a0,l);a1=transposed(a1,l);
+    #pragma unroll
+    for(int t=0;t<4;t++){
+      U k=j*4+t;
+      U u=t==0?a0.a:t==1?a0.b:t==2?a0.c:a0.d;
+      U v=t==0?a1.a:t==1?a1.b:t==2?a1.c:a1.d;
+      u=butterfly(u,l);v=butterfly(v,l);
+      Four w0=decode(u,(s0>>(8*t))&255),w1=decode(v,(s1>>(8*t))&255);
+      step(acc,w0.a,w1.a,w0.b,w1.b,X[k*16+l],X[k*16+l+4]);
+      step(acc,w0.c,w1.c,w0.d,w1.d,X[k*16+l+8],X[k*16+l+12]);
+    }
   }
   if(l==0){tmp[p*16+g]=acc.a;tmp[p*16+g+8]=acc.c;}
   asm volatile("bar.sync 0;":::"memory");

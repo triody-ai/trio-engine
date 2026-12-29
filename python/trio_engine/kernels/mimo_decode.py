@@ -71,6 +71,27 @@ def decode(x, ids, mix, weights):
     return out
 
 
+@triton.jit
+def _append_window(RING, PRIOR, WRITE, CURRENT, OUT):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * 512 + tl.arange(0, 512)
+    if row < 127:
+        src = tl.load(PRIOR + row)
+        value = tl.load(RING + src * 2560 + cols)
+    else:
+        slot = tl.load(WRITE)
+        value = tl.load(CURRENT + cols)
+        tl.store(RING + slot * 2560 + cols, value)
+    tl.store(OUT + row * 2560 + cols, value)
+
+
+def append_window(ring, prior, write, current):
+    """Full active window only. The 127 reads exclude the slot being replaced."""
+    out = torch.empty_like(ring)
+    _append_window[(128, 5)](ring, prior, write, current, out, num_warps=2)
+    return out
+
+
 @triton.jit(do_not_specialize=["n"])
 def _read(L, O, A, B, C, n, S0: tl.constexpr, S1: tl.constexpr, S2: tl.constexpr):
     i = tl.program_id(0) * 2 + tl.arange(0, 2)

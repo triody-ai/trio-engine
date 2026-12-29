@@ -653,8 +653,15 @@ class MiMo(Stepper):
                 # Read the previous tail before writing a tile of up to one
                 # window. A full prefill can wrap the same ring many times.
                 ring = layer[i]
-                kv = torch.cat((ring[prior], current[span]))
-                ring[write] = current[span]
+                if not slots and ring.is_cuda and ring.shape == (128, 2560):
+                    # Only _WindowGraphs uses empty global slots. Its private staging
+                    # ring always supplies 127 prior rows and one disjoint write.
+                    from ..kernels.mimo_decode import append_window
+
+                    kv = append_window(ring, prior, write, current)
+                else:
+                    kv = torch.cat((ring[prior], current[span]))
+                    ring[write] = current[span]
                 result.append(_attend(q[span], kv, spec, mask, sink))
         else:
             layer[slots] = current

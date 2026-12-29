@@ -328,3 +328,38 @@ def test_projection_calibration_rejects_even_a_sign_bit(monkeypatch, bad):
     state = torch.random.get_rng_state()
     assert mimo_fused._calibrated(torch.device("cpu"), matrices, kernel, kernel) is (bad is None)
     assert torch.equal(state, torch.random.get_rng_state())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3), reason="B300")
+@torch.inference_mode()
+def test_append_window_graph_preserves_every_bf16_bit_and_wrapped_slot():
+    from trio_engine.graph import Captured
+    from trio_engine.kernels.mimo_decode import append_window
+
+    dev = torch.device("cuda")
+    rng = torch.Generator(device=dev).manual_seed(188)
+
+    def words(n):
+        bits = torch.randint(-32768, 32768, (n, 2560), dtype=torch.int16, device=dev, generator=rng)
+        return bits.view(torch.bfloat16)
+
+    ring = words(128)
+    prior = torch.arange(127, device=dev)
+    slot = torch.tensor([127], device=dev)
+    current = words(1)
+    graph = Captured(append_window, (ring, prior, slot, current))
+    expected = words(128)
+    ring.copy_(expected)
+    positions = torch.arange(1, 128, device=dev)
+    for step in range(129):
+        write = (step + 127) % 128
+        rows = (positions + write) % 128
+        if step % 2:
+            rows = rows[torch.randperm(127, device=dev, generator=rng)]
+        prior.copy_(rows)
+        slot.fill_(write)
+        current.copy_(words(1))
+        kv = torch.cat((expected[prior], current))
+        expected[slot] = current
+        assert torch.equal(graph().view(torch.int16), kv.view(torch.int16))
+        assert torch.equal(ring.view(torch.int16), expected.view(torch.int16))
