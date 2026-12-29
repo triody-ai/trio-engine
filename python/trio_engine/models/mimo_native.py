@@ -104,6 +104,7 @@ def _use_global_prefill(spec, scores, sink):
         and scores.is_cuda
         and scores.is_contiguous()
         and not os.environ.get("TRIO_REFERENCE_KERNELS")
+        and torch.__version__ == "2.14.0+cu130"
         and torch.cuda.get_device_capability(scores.device) == (10, 3)
     )
 
@@ -114,11 +115,12 @@ def _attend(q, kv, spec, mask, sink):
     k, v = kv.split((groups * dim, groups * spec.value_dim), dim=-1)
     q = q.view(len(q), groups, spec.heads // groups, dim)
     scores = torch.einsum("thrd,khd->hrtk", q, k.view(-1, groups, dim)).flatten(0, 1)
+    weights = None
     if mask is not None and _use_global_prefill(spec, scores, sink):
         from ..kernels.mimo_global import normalize
 
         weights = normalize(scores)
-    else:
+    if weights is None:
         scores.mul_(dim**-0.5)
         if mask is not None:
             scores.masked_fill_(mask, -math.inf)

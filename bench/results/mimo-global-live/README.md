@@ -13,7 +13,52 @@ on shuffled pages. Compare with the dense operator and include the split
 reduction in each timing. Check causal masking, every sampled head against
 FP32, and effects on whole-model logits separately. Keep decode fixed.
 
-## Synthetic B300 screen
+## Current implementation
+
+Use one CUDA block with 1,024 threads per score row. Preserve the BF16
+rounding after scaling, then reproduce the large-row FP32 reduction order
+of [PyTorch 2.14.0](https://github.com/pytorch/pytorch/blob/v2.14.0/aten/src/ATen/native/cuda/SoftMax.cu).
+Compute visibility from the causal suffix. Write BF16 probabilities back
+in place. The QK and PV products keep their original shapes. The kernel
+never drops an older key or approximates the normalization.
+
+This path targets SM103, torch 2.14.0+cu130, 64 BF16 heads, 192 key channels,
+128 to 512 query positions, and 16,384 to 524,288 keys. Other cases,
+sliding windows, sinks, stream capture, and TRIO_REFERENCE_KERNELS use the
+original operator. The CUDA wheel supplies the optional NVRTC bindings.
+The loader uses a private PyTorch API, so the version check is intentional.
+An unavailable compiler or module loader leaves the scores untouched and
+uses the original PyTorch path. A launch error propagates to the caller.
+
+[Direct normalization checks](normalization.jsonl) span 22 key counts and
+four input distributions. In this screen, nv used scalar stores and mode1
+used vector stores. Both agreed with the Triton implementation below on
+776,527,552 BF16 elements. The final kernel uses four-value loads and
+stores. On 512 queries at 524,118 keys, median normalization time fell
+from 75.42 ms for Triton to 36.29 ms for mode1 across five alternating calls.
+
+The [prototype decoder check](cuda-screen.jsonl) compared mode1 with Triton.
+The [integrated CUDA run](cuda.jsonl) compared the final implementation
+against the original torch operator with the same grouped MLP on both sides.
+The two experiments ran separately. Each used a single warm pair per context.
+The integrated check counted exactly 18 calls for every preview, zero for
+the baseline, and compared every byte in 48 output-logit tensors.
+A recoverable allocation retry occurred on the full-window pair.
+
+| Final positions | Torch global ms | CUDA global ms | Torch whole ms | CUDA whole ms |
+|---:|---:|---:|---:|---:|
+| 32,499 | 241 | 143 | 574 | 475 |
+| 163,840 | 1,003 | 521 | 1,648 | 1,181 |
+| 471,859 | 3,480 | 2,018 | 4,851 | 3,389 |
+| 524,288 | 3,213 | 1,661 | 4,687 | 3,130 |
+
+The integrated runner used #86, #88 and the updated grouped experts from #89.
+The control and treatment differ only in the global prefill dispatch.
+The model process took 19.64 ms to load the kernel after tests had already
+warmed the compiler cache. Cold compilation is excluded. The model used
+synthetic weights and a populated prefix. The timing limits below apply.
+
+## Earlier synthetic B300 screen
 
 [Five separate profiles](profile.jsonl) per shape on the native BF16 path
 include allocation and gather from compact pages. With 512 queries and
@@ -41,7 +86,7 @@ it fell from 264.76 to 165.26 ms. The candidate used four heads and 1,024
 elements per block. Increasing to eight heads saved under 1% on this shape.
 The sweep excludes gather, allocation of inputs, and compilation.
 
-## Full decoder check
+## Earlier Triton decoder check
 
 [One exploratory pair per length](triton.jsonl) compares #86, #88 and #89
 together with and without the Triton variant on one B300. The native
