@@ -1,5 +1,7 @@
 """Experimental B300 long-history attention using fixed cuDNN plans."""
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -41,6 +43,35 @@ def _offsets(like, length):
     return seq
 
 
+def _history(query, prefix, triple):
+    # Batch only complete, fully visible 64K blocks. Keep one partial output
+    # and LSE per block, in the same order as the single-block plan.
+    width, block = len(query), 65536
+    count = len(prefix) // block
+    copies = 3 if triple else 1
+    x = query.view(width, 16, 4, 192).transpose(0, 1)
+    x = x.expand(copies, -1, -1, -1, -1).contiguous().view(copies, 16, width * 4, 192)
+    outputs, logs = [], []
+    i = 0
+    while i < count:
+        b = copies if count - i >= copies else 1
+        rows = prefix[i * block : (i + b) * block]
+        k = rows[:, :768].view(b, block, 4, 192).transpose(1, 2)
+        v = rows[:, 768:].view(b, block, 4, 128).transpose(1, 2)
+        o, z = torch.ops.aten._scaled_dot_product_cudnn_attention.default(
+            x[:b], k, v, None, True, 0.0, False, False, scale=192**-0.5
+        )[:2]
+        assert o.is_contiguous() and z.is_contiguous()
+        if b == 1:
+            outputs.append(o)
+            logs.append(z)
+        else:
+            outputs.extend(o.view(b, 16, width * 4, 128).split(1))
+            logs.extend(z.view(b, 16, width * 4).split(1))
+        i += b
+    return outputs, logs
+
+
 def folded(q, kv):
     """Fold four adjacent query heads into time only over unmasked history."""
     n, past = len(q), len(kv) - len(q)
@@ -55,17 +86,8 @@ def folded(q, kv):
     query[:n].copy_(q)
     # The entire first region is visible to every query. Grouping heads
     # 4:1 preserves ownership because each KV head serves 16 query heads.
-    x = query.view(width, 16, 4, 192).transpose(0, 1).contiguous().view(1, 16, width * 4, 192)
-    outputs, logs = [], []
-    for rows in kv[:start].split(block):
-        k = rows[:, :768].view(1, block, 4, 192).transpose(1, 2)
-        v = rows[:, 768:].view(1, block, 4, 128).transpose(1, 2)
-        o, z = torch.ops.aten._scaled_dot_product_cudnn_attention.default(
-            x, k, v, None, True, 0.0, False, False, scale=192**-0.5
-        )[:2]
-        assert o.is_contiguous() and z.is_contiguous()
-        outputs.append(o)
-        logs.append(z)
+    triple = width == 768 and blocks >= 3 and os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "fold4-b3"
+    outputs, logs = _history(query, kv[:start], triple)
     seq = _offsets(q, n)
 
     def segment(region, size, causal):

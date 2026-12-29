@@ -223,7 +223,7 @@ class NativeExecutor:
             self.engine.add(self.model)
             self.model.check_live_capacity(self.engine, self.graph, limit=context)
             if self.engine.device.type == "cuda":
-                if self.model.paired_prefill and os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "fold4":
+                if self.model.paired_prefill and os.getenv("TRIO_MIMO_ONLINE_PREFILL") in ("fold4", "fold4-b3"):
                     # The executor steps on a different thread from bind.
                     # cuDNN's plan cache is thread-local.
                     self.pool.submit(self.model.warm_execution_thread).result()

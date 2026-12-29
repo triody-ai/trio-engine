@@ -99,7 +99,7 @@ def _rows(batch, lengths, offsets, ppc, tpp, window, compact=False):
 
 
 def _online_prefill():
-    return os.getenv("TRIO_MIMO_ONLINE_PREFILL") in ("1", "fold4")
+    return os.getenv("TRIO_MIMO_ONLINE_PREFILL") in ("1", "fold4", "fold4-b3")
 
 
 def _read_prefill(layer, address):

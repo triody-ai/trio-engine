@@ -605,7 +605,9 @@ def test_online_ring_snapshot(q):
     assert torch.equal(ring[index], current[-128:])
 
 
-@pytest.mark.parametrize("value,enabled", [("0", False), ("unknown", False), ("1", True), ("fold4", True)])
+@pytest.mark.parametrize(
+    "value,enabled", [("0", False), ("unknown", False), ("1", True), ("fold4", True), ("fold4-b3", True)]
+)
 def test_online_mode(monkeypatch, value, enabled):
     monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", value)
     assert mimo._online_prefill() is enabled
@@ -649,4 +651,37 @@ def test_folded_prefix_and_causal_boundary(monkeypatch, q, past):
     kv[-1, 768:] = 1024
     changed = mimo_online.online(query, kv)
     assert torch.equal(y[:-1].view(torch.uint8), changed[:-1].view(torch.uint8))
+    assert not torch.equal(y[-1], changed[-1])
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q,past", [(748, 196608), (768, 196609), (769, 196609), (747, 520385), (748, 521142)])
+def test_folded_history_batch(monkeypatch, q, past):
+    from trio_engine.kernels import mimo_online
+
+    if not torch.backends.cudnn.enabled or torch.backends.cudnn.version() != 92400:
+        pytest.skip("requires cuDNN 9.24.0")
+    torch.manual_seed(713)
+    query = torch.randn(q, 13568, device="cuda", dtype=torch.bfloat16)[:, :12288].view(q, 64, 192)
+    kv = torch.randn(q + past, 1280, device="cuda", dtype=torch.bfloat16)
+    monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", "fold4")
+    reference = mimo_online.online(query, kv)
+    calls = []
+    dense = torch.ops.aten._scaled_dot_product_cudnn_attention
+    op = dense.default
+
+    def observe(x, *args, **kwargs):
+        calls.append(len(x))
+        return op(x, *args, **kwargs)
+
+    monkeypatch.setattr(dense, "default", observe)
+    monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", "fold4-b3")
+    y = mimo_online.online(query, kv)
+    blocks = (past - 1) // 65536
+    assert calls == ([3] * (blocks // 3) + [1] * (blocks % 3) if q <= 768 else [1] * blocks)
+    assert torch.equal(y.view(torch.int16), reference.view(torch.int16))
+    kv[-1, :768].zero_()
+    kv[-1, 768:] = 1024
+    changed = mimo_online.online(query, kv)
+    assert torch.equal(y[:-1].view(torch.int16), changed[:-1].view(torch.int16))
     assert not torch.equal(y[-1], changed[-1])

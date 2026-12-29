@@ -76,7 +76,7 @@ def _merge(Part, Stats, Out, S: tl.constexpr, P: tl.constexpr):
 
 def _fold_enabled():
     return (
-        os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "fold4"
+        os.getenv("TRIO_MIMO_ONLINE_PREFILL") in ("fold4", "fold4-b3")
         and torch.backends.cudnn.enabled
         and torch.backends.cudnn.version() == 92400
     )
@@ -168,6 +168,10 @@ def warm_folded(device):
     if _fold_enabled():
         # cuDNN caches these plans per thread. Use both fixed widths here,
         # before a real request first crosses the full-prefix threshold.
-        for n in (768, 1024):
+        shapes = [(768, 65537), (1024, 65537)]
+        if os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "fold4-b3":
+            # The extra plan batches three complete non-causal history blocks.
+            shapes.append((768, 3 * 65536 + 1))
+        for n, past in shapes:
             frame = torch.zeros((n, 13568), device=device, dtype=torch.bfloat16)
-            online(frame[:, :12288].view(n, 64, 192), frame.new_zeros((65537 + n, 1280)))
+            online(frame[:, :12288].view(n, 64, 192), frame.new_zeros((past + n, 1280)))
