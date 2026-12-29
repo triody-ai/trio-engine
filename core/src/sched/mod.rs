@@ -542,6 +542,8 @@ struct Reading {
     /// Compute this prefix without sampling. A later fragment supplies the
     /// remaining input on the same KV and recurrent pages.
     prefill_only: bool,
+    /// Absolute output position at which a live request pauses, within the session cap.
+    request_end: Option<u32>,
     /// Save once at this full-page boundary, before reading private input.
     checkpoint: Option<(StepperId, usize)>,
     restore: Vec<PageId>,

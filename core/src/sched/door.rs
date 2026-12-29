@@ -432,6 +432,31 @@ impl Scheduler {
         prefill_only: bool,
         condition: Vec<i32>,
     ) -> Result<u32, String> {
+        self.inject_request(
+            id,
+            s,
+            tokens,
+            elements,
+            limit,
+            prefill_only,
+            condition,
+            None,
+        )
+    }
+
+    /// A request can reserve only its own reply. The session limit still bounds all replies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_request(
+        &mut self,
+        id: SessionId,
+        s: usize,
+        tokens: Vec<i32>,
+        elements: &[(Payload, u64)],
+        limit: usize,
+        prefill_only: bool,
+        condition: Vec<i32>,
+        request_max_new: Option<u32>,
+    ) -> Result<u32, String> {
         let session = self.sessions.get_mut(&id).ok_or("unknown session")?;
         let graph = &session.pipeline.nodes;
         if graph.len() != 2
@@ -501,11 +526,18 @@ impl Scheduler {
             })
         });
         let next = lm.generated + u32::from(sampling);
+        let request_end = match request_max_new {
+            Some(n) if (n == 0) != prefill_only => return Err("invalid live request budget".into()),
+            Some(n) => Some(next.checked_add(n).ok_or("live context exhausted")?),
+            None => None,
+        };
+        let reserved = request_end.unwrap_or(lm.sampling.max_new);
         if next >= lm.sampling.max_new
+            || reserved > lm.sampling.max_new
             || lm.tokens.len() - lm.generated as usize
                 + r.live.as_ref().map_or(0, Vec::len)
                 + tokens.len()
-                + lm.sampling.max_new as usize
+                + reserved as usize
                 > limit
         {
             return Err("live context exhausted".into());
@@ -526,6 +558,7 @@ impl Scheduler {
         encoder.live = true;
         r.serial_media = enc.worker == spec.worker;
         r.prefill_only = prefill_only;
+        r.request_end = request_end;
         if pause {
             return Ok(next);
         }
