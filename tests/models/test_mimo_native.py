@@ -231,6 +231,55 @@ def test_compact_kv_multiple_sessions_and_wraps(tmp_path, budget):
     torch.testing.assert_close(actual, reference, atol=0, rtol=0)
 
 
+def test_single_row_window_runs_keep_exact_logits_after_wrap_and_reuse(tmp_path, monkeypatch):
+    """Exercise the graph inputs and page writes on CPU with statically bound calls."""
+    from trio_engine import graph
+    from trio_engine.models.mimo_native import _WindowGraphs
+
+    cfg, weights = checkpoint(tmp_path)
+    # Two local runs separated by global attention. Give each layer its own
+    # storage, even where this tiny fixture repeats its projection values.
+    layout = [0, 1, 1, 2, 1, 2]
+    cfg.update(num_hidden_layers=len(layout), hybrid_layer_pattern=[int(i == 1) for i in layout])
+    cfg["moe_layer_freq"] = [0] + [1] * (len(layout) - 1)
+    tensors = {k: v for k, v in weights.items() if not k.startswith("model.layers.")}
+    for i, src in enumerate(layout):
+        prefix = f"model.layers.{src}."
+        for name, value in weights.items():
+            if name.startswith(prefix):
+                tensors[name.replace(prefix, f"model.layers.{i}.")] = value.clone()
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    save_file(tensors, tmp_path / "model.safetensors")
+
+    prompts = [[7], PROMPTS[1], PROMPTS[2], PROMPTS[0]]
+    reference, trial = [], []
+    expected = run(tmp_path, 1, prompts, reference, compact=True)
+    invocations = []
+
+    class Replay:
+        def __init__(self, forward, inputs, pool):
+            self.forward, self.inputs = forward, inputs
+
+        def __call__(self):
+            invocations.append(self)
+            return self.forward(*self.inputs)
+
+    bind = MiMo.bind
+
+    def with_runs(model, binding):
+        bind(model, binding)
+        with monkeypatch.context() as ctx:
+            ctx.setattr(graph, "Captured", Replay)
+            ctx.setattr(torch.cuda, "graph_pool_handle", lambda: None)
+            ctx.setattr(torch.cuda, "synchronize", lambda device: None)
+            model.windows = _WindowGraphs(model)
+
+    monkeypatch.setattr(MiMo, "bind", with_runs)
+    assert run(tmp_path, 1, prompts, trial, compact=True) == expected
+    assert len(set(invocations)) == 2
+    torch.testing.assert_close(trial, reference, rtol=0, atol=0)
+
+
 def test_compact_kv_shared_prefix_stays_read_only(tmp_path):
     checkpoint(tmp_path, packed=True, release_heads=True)
     prefix = [7, 2, 1, 3, 8, 16, 5, 9] * 18

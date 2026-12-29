@@ -394,6 +394,70 @@ def _capture_experts(decoders, weights, c, table):
     return graphs
 
 
+class _WindowGraphs:
+    """Capture consecutive SWA layers. Global attention keeps its exact changing K."""
+
+    @torch.inference_mode()
+    def __init__(self, model):
+        from ..graph import Captured
+
+        self.spec = spec = next(s for s in model.specs if s.window)
+        self.x = model.local.new_zeros(1, model.c["hidden_size"])
+        count = model.manifest.state_pages[1]
+        self.rings = model.local.new_zeros(count, *model.local_shape)
+        self.prior = torch.arange(spec.window - 1, device=model.device)
+        self.write = self.prior.new_full((1,), spec.window - 1)
+        self.angles = spec.angles(self.write)
+        pool = torch.cuda.graph_pool_handle()
+        self.runs = {}
+        rings = iter(self.rings)
+        rows = [(slice(0, 1), (0, self.prior, self.write), None)]
+        first = 0
+        while first < len(model.specs):
+            if not model.specs[first].window:
+                first += 1
+                continue
+            end = first
+            layers = []
+            while end < len(model.specs) and model.specs[end].window:
+                layers.append((end, (next(rings),)))
+                end += 1
+
+            def run(x, layers=layers):
+                for i, layer in layers:
+                    x = model._block(x, i, layer, (), rows, self.angles, None)
+                return x
+
+            self.runs[first] = (end, Captured(run, (self.x,), pool))
+            first = end
+        torch.cuda.synchronize(model.device)
+
+    def forward(self, model, x, slots, rows, angles, state):
+        # Stage only live pages. Captures never address arena memory during
+        # warmup and cannot pin a previous owner's page numbers.
+        _, prior, write = rows[self.spec][0][1]
+        self.prior.copy_(prior)
+        self.write.copy_(write)
+        for dst, src in zip(self.angles, angles[self.spec], strict=True):
+            dst.copy_(src)
+        pages = torch.tensor(state, device=model.device)
+        chunks, offsets = pages // model.local.shape[1], pages % model.local.shape[1]
+        self.rings.copy_(model.local[chunks, offsets])
+        i = 0
+        full = iter(model.layers)
+        while i < len(model.specs):
+            if i in self.runs:
+                i, run = self.runs[i]
+                self.x.copy_(x)
+                x = run()
+            else:
+                spec = model.specs[i]
+                x = model._block(x, i, next(full), slots, rows[spec], angles[spec], model.expert_graphs.get(i))
+                i += 1
+        model.local[chunks, offsets, write] = self.rings.index_select(1, write).squeeze(1)
+        return x
+
+
 @dataclass(frozen=True)
 class Config:
     max_position: int
@@ -445,6 +509,7 @@ class MiMo(Stepper):
         self.prefillers = {}
         self.decoders = {}
         self.expert_graphs = {}
+        self.windows = None
         self.tpp = tokens_per_page
         # K and V have different widths, and SWA has twice as many KV heads.
         self.compact_kv = compact_kv
@@ -483,6 +548,12 @@ class MiMo(Stepper):
         self.layers = pages.split([s.kv for s in self.specs if not (self.compact_kv and s.window)], dim=-1)
         if self.compact_kv:
             self.local = b.arena.pages(b.state_class, self.local_shape, self.dtype)
+        if (
+            self.compact_kv
+            and self.expert_graphs
+            and all(i in self.decoders for i, spec in enumerate(self.specs) if spec.window)
+        ):
+            self.windows = _WindowGraphs(self)
         feed = b.arena.named.get("encoder.emit")
         self.feeds = b.arena.pages(feed, (self.c["hidden_size"],), torch.float32) if feed is not None else None
 
@@ -600,6 +671,17 @@ class MiMo(Stepper):
                 ]
         return F.linear(torch.cat(result), self.weights[name + "o_proj.weight"])
 
+    def _block(self, x, i, layer, slots, rows, angles, graph):
+        name = f"model.layers.{i}."
+        w, eps = self.weights, self.c["layernorm_epsilon"]
+        h = self.norm(x, w[name + "input_layernorm.weight"], eps)
+        x = x + self._attention(h, slots, layer, self.specs[i], name + "self_attn.", rows, angles)
+        h = self.norm(x, w[name + "post_attention_layernorm.weight"], eps)
+        if graph is not None:
+            graph.inputs[0].copy_(h)
+            return x + graph()
+        return x + _mlp(h, w, name + "mlp.", self.c, self.table, self.decoders.get(i), prefill=self.prefillers.get(i))
+
     @torch.inference_mode()
     def forward(self, batch: ArBatch, feeds=(), *, steps=()):
         if batch.hole is not None:
@@ -627,20 +709,19 @@ class MiMo(Stepper):
                     torch._assert_async(((chunk >= 0) & (chunk < len(self.layers[0]))).all())
         angles = {s: s.angles(batch.positions) for s in rows}
         eps = self.c["layernorm_epsilon"]
-        layers = self._session_layers(steps) if self.compact_kv else self.layers
-        for i, (spec, layer) in enumerate(zip(self.specs, layers, strict=True)):
-            name = f"model.layers.{i}."
-            h = self.norm(x, w[name + "input_layernorm.weight"], eps)
-            x = x + self._attention(h, slots, layer, spec, name + "self_attn.", rows[spec], angles[spec])
-            h = self.norm(x, w[name + "post_attention_layernorm.weight"], eps)
-            if len(h) == 1 and i in self.expert_graphs:
-                graph = self.expert_graphs[i]
-                graph.inputs[0].copy_(h)
-                x = x + graph()
-            else:
-                x = x + _mlp(
-                    h, w, name + "mlp.", self.c, self.table, self.decoders.get(i), prefill=self.prefillers.get(i)
-                )
+        if (
+            self.windows is not None
+            and len(x) == len(steps) == 1
+            and lengths[0] >= self.windows.spec.window
+            and not steps[0].restore
+            and len(steps[0].state) == self.manifest.state_pages[1]
+        ):
+            x = self.windows.forward(self, x, slots, rows, angles, steps[0].state)
+        else:
+            layers = self._session_layers(steps) if self.compact_kv else self.layers
+            for i, (spec, layer) in enumerate(zip(self.specs, layers, strict=True)):
+                graph = self.expert_graphs.get(i) if len(x) == 1 else None
+                x = self._block(x, i, layer, slots, rows[spec], angles[spec], graph)
         if not batch.sampling.rows:
             return None
         h = self.norm(x[batch.logits_idx], w["model.norm.weight"], eps)
