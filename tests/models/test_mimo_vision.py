@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from trio_engine.models import loader
-from trio_engine.models.mimo_media import _band, _release, _screen_attention, _tile_vision
+from trio_engine.models.mimo_media import _band, _release, _screen_attention, _tile_vision, _towers
 
 
 @pytest.mark.parametrize("length", [1, 63, 64, 65, 127, 128, 129, 192, 193, 337])
@@ -39,16 +39,36 @@ def test_visible_keys_and_first_position(length, width, biased):
         assert band.cache_info().hits == 1
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@torch.inference_mode()
-def test_tiled_release_tower_across_row_and_column_attention(dtype):
-    from trio_engine.models.mimo_capture import vision_plan
-
+@pytest.fixture
+def release():
     if not os.environ.get("TRIO_MIMO_REFERENCE"):
         pytest.skip("set TRIO_MIMO_REFERENCE to the pinned source and config directory")
     root = Path(os.environ["TRIO_MIMO_REFERENCE"])
-    source = _release(root)
-    cfg = loader.config(root)["vision_config"]
+    return _release(root), loader.config(root)
+
+
+def test_rl_merger_and_local_sinks(release):
+    source, cfg = release
+    with torch.device("meta"):
+        visual = _towers(source, cfg).visual
+    # The 9ab15d2 RL shard has no merger biases. Only the 24 local
+    # attention blocks carry an independently learned sink per query head.
+    assert set(visual.merger.state_dict()) == {"ln_q.weight", "mlp.0.weight", "mlp.2.weight"}
+    assert len(visual.blocks) - len(visual.fullatt_block_indexes) == 24
+    for i, block in enumerate(visual.blocks):
+        if i in visual.fullatt_block_indexes:
+            assert block.attn.sinks is None
+        else:
+            assert block.attn.sinks.shape == (cfg["vision_config"]["num_heads"],)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_tiled_release_tower_across_row_and_column_attention(dtype, release):
+    from trio_engine.models.mimo_capture import vision_plan
+
+    source, config = release
+    cfg = config["vision_config"]
     # Preserve all 28 layers, the 4:1 GQA ratio, spatial merge and actual
     # pattern of row/column permutations. Shrink only the feature dimensions.
     cfg.update(
