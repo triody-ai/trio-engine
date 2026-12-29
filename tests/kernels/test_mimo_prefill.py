@@ -82,17 +82,17 @@ def test_prefill_exact(monkeypatch):
     warmed = []
     original = mimo_grouped.warm_routes
 
-    def warm(device):
-        warmed.append(device)
-        original(device)
+    def warm(device, *, wide):
+        warmed.append((device, wide))
+        original(device, wide=wide)
 
     monkeypatch.setattr(mimo_grouped, "warm_routes", warm)
-    fast = mimo._prefill_layers(c, dev, torch.bfloat16, w)[0]
+    fast = mimo._prefill_layers(c, dev, torch.bfloat16, w, wide=True)[0]
     assert torch.equal(before, torch.cuda.get_rng_state(dev))
     monkeypatch.setattr(mimo_grouped, "_native_unpack", lambda: False)
     fallback = mimo._prefill_layers(c, dev, torch.bfloat16, w)[0]
     assert fallback[0] is mimo_prefill.prefill
-    assert warmed == ([dev] if fast[0] is mimo_grouped.direct else [])
+    assert warmed == ([(dev, True)] if fast[0] is mimo_grouped.direct else [])
     for n in (1, 2, 3, 32, 53, 127, 160, 512, 213, 235, 236, 513, 747, 748, 17, 160, 1024):
         if n == 17:
             # Force the final experts to span offsets beyond 2 GiB.

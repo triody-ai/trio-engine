@@ -98,13 +98,13 @@ def _rows(batch, lengths, offsets, ppc, tpp, window, compact=False):
             yield slice(lo, hi), address, mask
 
 
-def _use_global_prefill(spec, q, width, sink):
+def _use_global_prefill(spec, q, width, sink, *, limit=512):
     # _rows supplies a causal suffix for every non-windowed sequence.
     return (
         not spec.window
         and sink is None
         and (spec.heads, spec.groups, spec.dim, spec.value_dim) == (64, 4, 192, 128)
-        and 128 <= len(q) <= 512
+        and 128 <= len(q) <= limit
         and 16_384 <= width <= 524_288
         and q.dtype == torch.bfloat16
         and q.is_cuda
@@ -116,10 +116,17 @@ def _use_global_prefill(spec, q, width, sink):
 
 def _attend(q, kv, spec, mask, sink, *, bounded=False):
     """Broadcast each KV head over its own query group. The sink is a logit with value zero."""
-    if bounded and not spec.window and mask is not None and 512 < len(q) <= 1024:
+    if (
+        bounded
+        and not spec.window
+        and 512 < len(q) <= 1024
+        and mask is not None
+        and mask.shape == (len(q), len(kv))
+        and len(kv) >= len(q)
+    ):
         if (
             os.environ.get("TRIO_MIMO_ONLINE_PREFILL") == "1"
-            and _use_global_prefill(spec, q[:512], len(kv), sink)
+            and _use_global_prefill(spec, q, len(kv), sink, limit=1024)
             and q.stride() == (13568, 192, 1)
             and kv.is_contiguous()
             and not torch.are_deterministic_algorithms_enabled()
@@ -336,7 +343,7 @@ def _decode_layers(c, device, dtype, weights, *, views=None):
     return {i: (decode, matrices) for i, matrices in views.items()}
 
 
-def _prefill_layers(c, device, dtype, weights, *, views=None):
+def _prefill_layers(c, device, dtype, weights, *, views=None, wide=False):
     if views is None:
         views = _projection_views(c, device, dtype, weights)
     if not views:
@@ -349,14 +356,14 @@ def _prefill_layers(c, device, dtype, weights, *, views=None):
         from ..kernels import mimo_grouped
     except ImportError:
         mimo_grouped = None
-    project = mimo_grouped.direct if mimo_grouped and mimo_grouped.supported(device) else prefill
+    project = mimo_grouped.direct if mimo_grouped and mimo_grouped.supported(device, wide=wide) else prefill
     layers = {}
     for i, matrices in views.items():
         aligned = all(w.data_ptr() % 16 == 0 and w.stride(0) % 16 == 0 for w, _ in matrices)
         same_scale_stride = matrices[0][1].stride(0) == matrices[1][1].stride(0)
         layers[i] = (project if aligned and same_scale_stride else prefill, matrices)
     if mimo_grouped and any(fn is mimo_grouped.direct for fn, _ in layers.values()):
-        mimo_grouped.warm_routes(device)
+        mimo_grouped.warm_routes(device, wide=wide)
     return layers
 
 
@@ -498,7 +505,9 @@ class MiMo(Stepper):
         views = _projection_views(self.c, b.device, self.dtype, self.weights)
         self.decoders = _decode_layers(self.c, b.device, self.dtype, self.weights, views=views)
         self.expert_graphs = {} if self.eager else _capture_experts(self.decoders, self.weights, self.c, self.table)
-        self.prefillers = _prefill_layers(self.c, b.device, self.dtype, self.weights, views=views)
+        self.prefillers = _prefill_layers(
+            self.c, b.device, self.dtype, self.weights, views=views, wide=self.manifest.max_num_batched_tokens > 512
+        )
         self.rope = select("rope", b.device)
         self.norm = select("rms_norm", b.device)
         pages = b.arena.pages(b.kv_class, (self.tpp, self.width), self.dtype)
