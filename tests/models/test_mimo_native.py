@@ -1,6 +1,7 @@
 """MiMo-V2.6-Flash-RL decoder on the same pages as the other Trio decoders."""
 
 import json
+import math
 
 import numpy as np
 import pytest
@@ -8,7 +9,8 @@ import torch
 from safetensors.torch import save_file
 
 from trio_engine import pipeline
-from trio_engine.engine import Engine
+from trio_engine.arena import weight_bytes
+from trio_engine.engine import Engine, Refused, chunk_for
 from trio_engine.models.mimo_native import MiMo, _weights
 from trio_engine.recipe import START
 from trio_engine.stepper import Manifest, Stepper
@@ -178,11 +180,12 @@ def test_mixed_storage_and_plain_weights_give_the_same_logits(tmp_path):
     torch.testing.assert_close(torch.cat(packed_logits), torch.cat(plain_logits))
 
 
-def test_release_layout_without_allocating_weights(tmp_path):
+def release_config(tmp_path):
     """Shapes from model_pp0_ep0_shard0 of 9ab15d2b, including the extra two full-attention scales."""
     config, _ = checkpoint(tmp_path, packed=True)
     config.update(
         num_hidden_layers=48,
+        max_position_embeddings=1048576,
         hidden_size=4096,
         vocab_size=152576,
         hybrid_layer_pattern=[int(i not in (0, 5, 11, 17, 23, 29, 35, 41, 47)) for i in range(48)],
@@ -201,6 +204,11 @@ def test_release_layout_without_allocating_weights(tmp_path):
         num_experts_per_tok=8,
     )
     (tmp_path / "config.json").write_text(json.dumps(config))
+    return config
+
+
+def test_release_layout_without_allocating_weights(tmp_path):
+    config = release_config(tmp_path)
     lm = MiMo(tmp_path, dtype=torch.bfloat16)
     assert lm.manifest.state_bytes_per_token == 222720
     compact = MiMo(tmp_path, dtype=torch.bfloat16, compact_kv=True)
@@ -220,7 +228,8 @@ def test_release_layout_without_allocating_weights(tmp_path):
 def test_incremental_media_pages_match_full_context(tmp_path, compact):
     """Replace two token 19s with encoder outputs and append while the same KV pages are live."""
     _, weights = checkpoint(tmp_path, packed=True)
-    embedding = weights["model.embed_tokens.weight"][19]
+    embeddings = weights["model.embed_tokens.weight"]
+    embedding = embeddings[19]
 
     class Feed(Stepper):
         manifest = Manifest(name="encoder", stride=64, emit=64 * 4, max_num_batched_tokens=64)
@@ -239,26 +248,54 @@ def test_incremental_media_pages_match_full_context(tmp_path, compact):
                 out.append([(("pages", self.id, ids), len(ids))])
             return out
 
-    records = []
-    with Engine(START, "cpu", memory=32 << 20) as engine:
-        engine.add(Feed())
-        engine.add(MiMo(tmp_path, 3, tokens_per_page=2, compact_kv=compact))
-        sid = engine.open(
+    positions = []
+
+    class Trace(MiMo):
+        def step(self, steps):
+            for step in steps:
+                positions.extend(range(step.start, step.start + len(step.tokens)))
+            return super().step(steps)
+
+    def open_turn():
+        return engine.open(
             pipeline.llm("lm", "encoder", buffer=64),
             {"lm": ("tokens", [])},
             {"lm": {"max_new": 4, "eos": list(range(53)), "temperature": 0.0}},
             on_event=records.append,
         )
-        for i in range(2):
-            assert engine.inject(sid, [3, 18, -1, -1, 7], [(("bytes", b"a"), 2)], limit=64) == i
+
+    records = []
+    with Engine(START, "cpu", memory=32 << 20) as engine:
+        engine.add(Feed())
+        engine.add(Trace(tmp_path, 3, tokens_per_page=2, compact_kv=compact))
+        sid = open_turn()
+        fragment = [3, 18, -1, -1, 7]
+        media = [(("bytes", b"a"), 2)]
+        assert engine.start_live(sid, fragment, media, limit=64, prefix=4) == 0
+        history = []
+        for i in range(3):
+            if i:
+                assert engine.inject(sid, fragment, media, limit=64) == i
             while engine.step():
                 pass
+            history.extend([3, 18, 19, 19, 7])
+            assert positions == list(range(len(history)))
+            generated = [e.data[0] for e in records if e.kind == "output"]
+            assert len(generated) == i + 1
+            assert generated[-1] == run(tmp_path, 64, [history])[0][0]
+            # The last sample is the first input of the next append.
+            history.append(generated[-1])
         engine.abort(sid)
-    tokens = [e.data[0] for e in records if e.kind == "output"]
-    assert len(tokens) == 2
-    full = [3, 18, 19, 19, 7]
-    first, second = run(tmp_path, 64, [full, full + [tokens[0]] + full])
-    assert tokens == [first[0], second[0]]
+        # A second screen has the same placeholder IDs but different embeddings.
+        embedding = embeddings[23]
+        records.clear()
+        sid = open_turn()
+        assert engine.start_live(sid, fragment, [(("bytes", b"b"), 2)], limit=64, prefix=4) == 0
+        while engine.step():
+            pass
+        engine.abort(sid)
+        expected = run(tmp_path, 64, [[3, 18, 23, 23, 7]])[0]
+        assert [e.data[0] for e in records if e.kind == "output"] == expected[:1]
 
 
 def test_incompatible_expert_format_is_rejected(tmp_path):
@@ -289,9 +326,16 @@ def test_compact_kv_multiple_sessions_and_wraps(tmp_path, budget):
 
 
 def test_compact_kv_shared_prefix_stays_read_only(tmp_path):
-    checkpoint(tmp_path, packed=True)
-    prefix = [7, 2, 1, 3, 8, 16, 5, 9]
-    suffixes = [[2, 4], [22, 4, 17, 21, 33, 9, 23], [2, 4]]
+    checkpoint(tmp_path, packed=True, release_heads=True)
+    prefix = [7, 2, 1, 3, 8, 16, 5, 9] * 18
+    other = [9, *prefix[1:]]
+    # Mark three more positions than fit into the last complete four-token page.
+    cases = [
+        (prefix, [2, 4, 5, 6], 0),
+        (prefix, [22, 4, 17, 21, 33, 9, 23], len(prefix)),
+        (prefix, [2, 4, 5, 6], len(prefix)),
+        (other, [2, 4, 5, 6], 0),
+    ]
 
     class Feed(Stepper):
         manifest = Manifest(name="encoder", stride=64, emit=64 * 4, max_num_batched_tokens=64)
@@ -308,23 +352,31 @@ def test_compact_kv_shared_prefix_stays_read_only(tmp_path):
                 actual.append(logits)
             return logits
 
+    def open_turn():
+        return engine.open(
+            pipeline.llm("lm", "encoder", buffer=128),
+            {"lm": ("tokens", [])},
+            {"lm": {"max_new": 1, "temperature": 0.0}},
+        )
+
     with Engine(START, "cpu", memory=32 << 20) as engine:
         engine.add(Feed())
-        engine.add(Capture(tmp_path, 8, tokens_per_page=2, compact_kv=True))
-        for cached, suffix in zip((0, 8, 8), suffixes, strict=True):
-            sid = engine.open(
-                pipeline.llm("lm", "encoder", buffer=128),
-                {"lm": ("tokens", [])},
-                {"lm": {"max_new": 1, "temperature": 0.0}},
-            )
-            assert engine.start_live(sid, prefix + suffix, [], limit=64, prefix=8) == cached
+        engine.add(Capture(tmp_path, 16, tokens_per_page=4, compact_kv=True))
+        for head, suffix, cached in cases:
+            sid = open_turn()
+            assert engine.start_live(sid, head + suffix, [], limit=256, prefix=len(head) + 3) == cached
             while engine.step():
                 pass
             engine.abort(sid)
-    assert len(actual) == len(suffixes)
-    for output, suffix in zip(actual, suffixes, strict=True):
+            # Cancel a different window before its checkpoint. The previous prefix remains valid.
+            sid = open_turn()
+            assert engine.start_live(sid, [11] * 150, [], limit=256, prefix=144) == 0
+            assert engine.step()
+            engine.abort(sid)
+    assert len(actual) == len(cases)
+    for output, (head, suffix, _) in zip(actual, cases, strict=True):
         baseline = []
-        run(tmp_path, 8, [prefix + suffix], baseline)
+        run(tmp_path, 16, [head + suffix], baseline)
         torch.testing.assert_close(output, baseline[0], rtol=0, atol=0)
 
 
@@ -348,3 +400,83 @@ def test_compact_kv_rewinds_after_ring_wrap(tmp_path):
         while engine.step():
             pass
     assert [e.data[0] for e in events if e.kind == "output"] == expected[1:]
+
+
+def test_compact_kv_live_capacity(tmp_path, monkeypatch):
+    """Real scheduler and release page classes. Count positions on meta without executing a GPU model."""
+    config = release_config(tmp_path)
+    limit, outputs = 524288, 10
+    # Shape of a captured Taco cut, with synthetic IDs and media. No prompt or source image is needed.
+    media = [(("bytes", b"audio"), 2), (("bytes", b"image"), 672)]
+    holes = sum(count for _, count in media)
+    cut = [3] * 3810 + [-1] * 2 + [4] * 29 + [-1] * 672 + [5] * 201
+    prefix = limit - len(cut) - outputs
+    prompt = [1] * prefix + cut
+
+    class Encoder(Stepper):
+        manifest = Manifest(name="encoder", stride=holes, emit=config["hidden_size"] * 4)
+
+        def bind(self, binding):
+            self.page = binding.emit_class
+
+        def step(self, steps):
+            return [[(("pages", self.page, list(step.emit)), len(step.emit))] for step in steps]
+
+    class Count(MiMo):
+        def step(self, steps):
+            for step in steps:
+                calls.append((step.start, len(step.tokens), len(step.restore)))
+                assert step.tokens.count(-1) == len(step.embeds)
+                assert len(step.state) == rings
+                assert len(step.pages) <= limit // self.tpp
+            return [42 if step.sample else None for step in steps]
+
+    model = Count(tmp_path, 512, dtype=torch.bfloat16, compact_kv=True)
+    weights = weight_bytes([(shape, dtype) for _, shape, dtype in _weights(config, model.specs, model.dtype)])
+    chunk = chunk_for([model])
+    state_bytes, rings = model.manifest.state_pages
+
+    def reserve(path, arena, *args):
+        arena.reserve(weights)
+        return {}
+
+    monkeypatch.setattr("trio_engine.models.mimo_native._load", reserve)
+    # One frozen prefix, one private continuation, and the encoder's outstanding page credit.
+    chunks = math.ceil(weights / chunk)
+    chunks += math.ceil((limit // model.tpp) / (chunk // model.manifest.kv_page_bytes))
+    chunks += math.ceil(2 * rings / (chunk // state_bytes))
+    chunks += math.ceil(holes / (chunk // Encoder.manifest.emit))
+
+    def open_turn(engine, events):
+        return engine.open(
+            pipeline.llm("lm", "encoder", buffer=holes),
+            {"lm": ("tokens", [])},
+            {"lm": {"max_new": outputs, "eos": [], "temperature": 0.0}},
+            on_event=events.append,
+        )
+
+    for capacity in (chunks - 1, chunks):
+        with Engine(START, "meta", memory=capacity * chunk, chunk_bytes=chunk, overlap=False) as engine:
+            engine.add(Encoder())
+            engine.add(model)
+            for warm in (False, True):
+                calls, events = [], []
+                if warm and capacity < chunks:
+                    with pytest.raises(Refused, match="memory"):
+                        open_turn(engine, events)
+                    break
+                sid = open_turn(engine, events)
+                hit = engine.start_live(sid, prompt, media, limit=limit, prefix=prefix)
+                assert hit == (prefix if warm else 0)
+                while engine.step():
+                    pass
+                engine.abort(sid)
+                assert [e.data[0] for e in events if e.kind == "output"] == [42] * outputs
+                if warm:
+                    assert calls[0][2] == rings
+                    assert [n for _, n, _ in calls] == [512] * 9 + [106] + [1] * (outputs - 1)
+                cursor = hit
+                for start, n, _ in calls:
+                    assert start == cursor
+                    cursor += n
+                assert cursor == limit - 1  # The last sample has no next step.
