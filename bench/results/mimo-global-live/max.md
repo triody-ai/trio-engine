@@ -174,3 +174,33 @@ PYTHONPATH=python python scripts/mimo_global_growth.py --shapes 522870
 PYTHONPATH=python python scripts/mimo_global_max.py --ordered --unpadded 522870
 PYTHONPATH="$tmp/python:$tmp/scripts" python scripts/mimo_global_max.py --ordered --unpadded 522870 --turn "$MODEL_DIR"
 ```
+
+### A/K comparison on odd widths
+
+`--k8` selects K instead of H. It uses [native eight-product BF16
+instructions](../../../scripts/mimo_global_k8.cu) for the two statistics
+passes. Each of four warps shares a key fragment across two groups of
+16 query rows. Only 4,096-key tiles entirely visible to the first query
+skip masking. H's final reductions and output pass run unchanged.
+
+The layer test compares K directly with A on the odd widths, including
+the rounding probe above. The eight-turn test retains A on even widths
+and the short fallback on Q89. It checks the ordered sequence of (Q, K)
+pairs against the actual requests after each arm. Each fixture currently
+yields seven odd chunks across nine global layers and 39 sampled
+distributions. The K timing covers the whole mixed session.
+
+NVRTC 13.0.88 compiled the two kernels offline for SM103 with 255 and
+254 registers per thread and no local loads or stores. They still read
+the keys twice before the final QK and PV pass. GPU equivalence, occupancy
+and elapsed time remain unverified. The flag uses the existing NVRTC and
+Triton dependencies and does not change production dispatch.
+
+Use the same environment as H. Omit `--unpadded` for both original
+fixtures or select one endpoint from the table above.
+
+```sh
+PYTHONPATH=python python scripts/mimo_global_max.py --k8
+PYTHONPATH=python python scripts/mimo_global_max.py --k8 --unpadded 522870
+PYTHONPATH="$tmp/python:$tmp/scripts" python scripts/mimo_global_max.py --k8 --unpadded 522870 --turn "$MODEL_DIR"
+```

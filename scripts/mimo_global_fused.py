@@ -33,6 +33,10 @@ def source():
 
 @functools.cache
 def compile_stats(device, src=None):
+    return compile_module(device, src or source(), ["normalize"])["normalize"]
+
+
+def compile_module(device, src, symbols):
     from cuda.bindings import nvrtc
     from torch.cuda._utils import _cuda_load_module
 
@@ -42,14 +46,14 @@ def compile_stats(device, src=None):
         return value
 
     with torch.cuda.device(device):
-        prog = checked(*nvrtc.nvrtcCreateProgram((src or source()).encode(), b"stats.cu", 0, [], []))
+        prog = checked(*nvrtc.nvrtcCreateProgram(src.encode(), b"stats.cu", 0, [], []))
         try:
             checked(*nvrtc.nvrtcCompileProgram(prog, 1, [b"--gpu-architecture=sm_103"]))
             binary = bytes(checked(*nvrtc.nvrtcGetCUBINSize(prog)))
             checked(*nvrtc.nvrtcGetCUBIN(prog, binary))
         finally:
             checked(*nvrtc.nvrtcDestroyProgram(prog))
-        return _cuda_load_module(binary, ["normalize"])["normalize"]
+        return _cuda_load_module(binary, symbols)
 
 
 def apply(scores, v, check=None, *, bk=64):
@@ -148,7 +152,7 @@ def shapes(rows):
                 yield 512, k
 
 
-def turns(seed, path, *, project_max=None, ordered=None, bk32=False, totals=(471859, 524288)):
+def turns(seed, path, *, project_max=None, ordered=None, bk32=False, k8=False, totals=(471859, 524288)):
     import mimo_kv_bench as bench
 
     from trio_engine.kernels import mimo_odd_pv
@@ -157,6 +161,9 @@ def turns(seed, path, *, project_max=None, ordered=None, bk32=False, totals=(471
     arms = "AEG" if bk32 else "AE"
     if ordered or project_max:
         arms = "AH" if ordered else "AF"
+    if k8:
+        assert ordered
+        arms = "AK"
     torch.manual_seed(seed)
     model = native.MiMo(path, dtype=torch.bfloat16, tokens_per_page=4, compact_kv=True)
     assert len(model.specs) == 48 and model.cfg.max_position >= bench.CAPACITY
@@ -182,7 +189,7 @@ def turns(seed, path, *, project_max=None, ordered=None, bk32=False, totals=(471
 
             with patch.object(mimo_odd_pv, "odd_pv", record):
                 result = run(arm)
-            assert calls == ([] if arm in "EGH" else widths)
+            assert calls == ([] if arm in "EGHK" else widths)
             return result
 
         measure(seed, total, "session", arms, checked)

@@ -415,3 +415,59 @@ def test_ordered_recompute_matches_native(growth, q, n):
     run = trial.layer(q, n, stream=True)
     run("A")
     run("H")
+
+
+@pytest.mark.parametrize("total", [471859, 524288, 471624, 471916, 521596, 522870])
+def test_k8_statistics_only_on_odd_widths(growth, total, monkeypatch):
+    import sys
+    from unittest.mock import MagicMock
+
+    import mimo_global_max as trial
+
+    kernels = SimpleNamespace(_finish=MagicMock(), _output=MagicMock(), _stats=MagicMock())
+    monkeypatch.setitem(sys.modules, "mimo_global_ordered", kernels)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda x: x.is_meta))
+    monkeypatch.setattr(torch.Tensor, "data_ptr", lambda x: x.storage_offset() * x.element_size())
+    calls, launches = [], []
+
+    def record(name):
+        def launch(*, grid, block, args):
+            tx, k, part, mx, q, n = args
+            assert grid == (4 * ((q + 31) // 32), 32, 4) and block == (128, 1, 1)
+            assert tx.is_contiguous() and tx.shape == (4, 16, q, 192)
+            assert k.stride() == (1280, 1) and len(k) == n
+            assert part.shape == (64 * q, 32) and mx.shape == (64 * q,)
+            calls.append((name, q, n))
+
+        return launch
+
+    monkeypatch.setattr(trial, "k8_stats", lambda device: {name: record(name) for name in ("peak", "denom")})
+    rows = list(growth.replay(total))[-8:]
+    expected = []
+    with torch.device("meta"):
+        for q, n in growth.shapes(rows):
+            x = torch.empty((q, 13568), dtype=torch.bfloat16)[:, :12288].view(q, 4, 16, 192)
+            k, v = x.new_empty((n, 1280)).split((768, 512), -1)
+            if n % 2:
+                assert trial.ordered(x, k, v, k8=True, launches=launches).shape == (q, 8192)
+                expected.append((q, n))
+                shifted = x.new_empty((n, 1280))[:, 1:769]
+                with pytest.raises(AssertionError):
+                    trial.ordered(x, shifted, v, k8=True)
+            else:
+                with pytest.raises(AssertionError):
+                    trial.ordered(x, k, v, k8=True)
+    assert launches == expected and expected
+    assert calls == [(name, q, n) for q, n in expected for name in ("peak", "denom")]
+    kernels._stats.__getitem__.assert_not_called()
+    assert kernels._finish.__getitem__.call_count == 2 * len(expected)
+    assert kernels._output.__getitem__.call_count == len(expected)
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+def test_k8_stats_match_native(growth):
+    import mimo_global_max as trial
+
+    run = trial.layer(128, 40961, stream=True, k8=True)
+    run("A")
+    run("K")

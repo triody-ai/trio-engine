@@ -4,9 +4,10 @@ import argparse
 import functools
 import gc
 import math
+from pathlib import Path
 
 import torch
-from mimo_global_fused import compile_stats, turns
+from mimo_global_fused import compile_module, compile_stats, turns
 from mimo_global_growth import PADDED, UNPADDED, measure, replay, shapes
 from mimo_global_live_bench import SPEC
 from mimo_global_tail_bench import combine as require_odd_pv
@@ -96,7 +97,13 @@ def check(x, k, v):
     return y
 
 
-def ordered(x, k, v, *, expected=None):
+@functools.cache
+def k8_stats(device):
+    src = Path(__file__).with_name("mimo_global_k8.cu").read_text()
+    return compile_module(device, src, ["peak", "denom"])
+
+
+def ordered(x, k, v, *, expected=None, k8=False, launches=None):
     from mimo_global_ordered import _finish, _output, _stats
 
     q, n = len(x), len(k)
@@ -121,11 +128,20 @@ def ordered(x, k, v, *, expected=None):
         wrong = x.new_full((4 * blocks,), -1, dtype=torch.int32)
     grid = (phases * math.ceil(m / (phases * bm)), 32, 4)
     odd = bool(n % 2)
+    if k8:
+        assert odd and tx.data_ptr() % 4 == k.data_ptr() % 4 == 0
+        kernels = k8_stats(x.device)
     for is_sum, result in [(False, mx), (True, den)]:
-        _stats[grid](
-            tx, k, part, mx, q, n, m, phases, odd, bm, is_sum, num_warps=8, num_stages=1, enable_reflect_ftz=False
-        )
+        if k8:
+            kernel = kernels["denom" if is_sum else "peak"]
+            kernel(grid=grid, block=(128, 1, 1), args=[tx, k, part, mx, q, n])
+        else:
+            _stats[grid](
+                tx, k, part, mx, q, n, m, phases, odd, bm, is_sum, num_warps=8, num_stages=1, enable_reflect_ftz=False
+            )
         _finish[(rows // 32,)](part, result, rows, 32, is_sum, num_warps=4, num_stages=1, enable_reflect_ftz=False)
+    if k8 and launches is not None:
+        launches.append((q, n))
     _output[(blocks, 4)](
         tx,
         k,
@@ -154,7 +170,7 @@ def ordered(x, k, v, *, expected=None):
     return out, torch.stack((mx, den), dim=1)
 
 
-def check_ordered(x, k, v, *, stress=False):
+def check_ordered(x, k, v, *, stress=False, k8=False):
     # Retain only A's scores. Compare probabilities inside H without allocating a second matrix.
     q, n = len(x), len(k)
     raw = op.project(x, k)
@@ -166,10 +182,10 @@ def check_ordered(x, k, v, *, stress=False):
     if stress:
         assert weights[16, 2, 1].view(torch.int16).item() == 66
     expected = combine(weights, v)
-    out, actual = ordered(x, k, v, expected=weights)
+    out, actual = ordered(x, k, v, expected=weights, k8=k8)
     assert torch.equal(actual.view(torch.int32), stats.view(torch.int32))
     exact(expected, out)
-    exact(expected, ordered(x, k, v))
+    exact(expected, ordered(x, k, v, k8=k8))
     return expected
 
 
@@ -196,9 +212,12 @@ def probe_rounding(x, k):
         k[2048, 384] = 0
 
 
-def layer(q, n, *, stream=False):
-    verify = check_ordered if stream else check
-    candidate = ordered if stream else attend
+def layer(q, n, *, stream=False, k8=False):
+    if k8:
+        assert stream and n % 2
+    verify = functools.partial(check_ordered, k8=k8) if stream else check
+    candidate = functools.partial(ordered, k8=k8) if stream else attend
+    challenger = "K" if k8 else "H" if stream else "F"
     x = torch.randn((q, 13568), device="cuda", dtype=torch.bfloat16)[:, :12288].view(q, 4, 16, 192)
     assert native._use_global_prefill(SPEC, x, n, None)
     k, v = x.new_empty((n, 1280)).normal_().split((768, 512), -1)
@@ -221,7 +240,7 @@ def layer(q, n, *, stream=False):
         k[0, 192] = 0
         probe_rounding(x, k)
     k[-1] = torch.nan
-    stress = check_ordered(x, k, v, stress=True) if stream else check(x, k, v)
+    stress = verify(x, k, v, stress=True) if stream else verify(x, k, v)
     assert torch.isfinite(stress[:-1]).all()
     del stress
     k.normal_()
@@ -230,7 +249,7 @@ def layer(q, n, *, stream=False):
     assert torch.isfinite(expected).all()
 
     def run(arm):
-        assert arm in ("A", "H" if stream else "F")
+        assert arm in ("A", challenger)
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         before = torch.cuda.memory_allocated()
@@ -250,32 +269,36 @@ def layer(q, n, *, stream=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--turn", metavar="MODEL_DIR", help="load #88 synthetic weights after the layer checks")
-    parser.add_argument("--ordered", action="store_true", help="compare A to H, recomputing QK without a score matrix")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ordered", action="store_true", help="compare A to H, recomputing QK without a score matrix")
+    mode.add_argument("--k8", action="store_true", help="compare A to K with native K8 statistics on odd widths")
     parser.add_argument(
         "--unpadded",
         type=int,
         choices=tuple(UNPADDED),
         metavar="END",
-        help="compare A/H on eight scripted turns ending at 471624, 471916, 521596 or 522870 without prefix padding",
+        help="compare eight scripted turns ending at 471624, 471916, 521596 or 522870 without prefix padding",
     )
     args = parser.parse_args()
-    if args.unpadded and not args.ordered:
-        parser.error("--unpadded requires --ordered")
+    stream = args.ordered or args.k8
+    if args.unpadded and not stream:
+        parser.error("--unpadded requires --ordered or --k8")
     totals = (args.unpadded,) if args.unpadded else tuple(PADDED)
     if not __debug__ or not torch.cuda.is_available() or torch.__version__ != "2.14.0+cu130":
         parser.error("requires B300, PyTorch 2.14.0+cu130 and enabled assertions")
     assert torch.cuda.get_device_capability() == (10, 3) and op.available(torch.device("cuda:0"))
-    arms = "AH" if args.ordered else "AF"
+    arms = "AK" if args.k8 else "AH" if stream else "AF"
     for seed in (831, 1729):
         torch.manual_seed(seed)
         for total in totals:
             for q, n in shapes(list(replay(total))[-8:]):
-                measure(seed, total, (q, n), arms, layer(q, n, stream=args.ordered))
+                if not args.k8 or n % 2:
+                    measure(seed, total, (q, n), arms, layer(q, n, stream=stream, k8=args.k8))
         torch.cuda.empty_cache()
     if args.turn:
         for seed in (831, 1729):
-            if args.ordered:
-                turns(seed, args.turn, ordered=ordered, totals=totals)
+            if stream:
+                turns(seed, args.turn, ordered=ordered, totals=totals, k8=args.k8)
             else:
                 turns(seed, args.turn, project_max=attend)
             gc.collect()

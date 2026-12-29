@@ -194,9 +194,12 @@ def session(bench, model, pages, state, rows, *, fused=None):
                 else:
                     assert mask is not None and native._use_global_prefill(spec, x, len(kv), sink)
                     hits[1 + int(len(x) == 512)] += 1
-                    if arm in "FH" or (arm in "EG" and len(x) == 512 and len(kv) % 2):
-                        replaced.append((len(x), len(kv)))
+                    odd = len(kv) % 2
+                    if arm in "FH" or (odd and (arm == "K" or (arm in "EG" and len(x) == 512))):
                         args = x.view(len(x), 4, 16, 192), *kv.split((768, 512), -1)
+                        if arm == "K":
+                            return fused(*args, k8=True, launches=replaced)
+                        replaced.append((len(x), len(kv)))
                         return fused(*args, bk=32) if arm == "G" else fused(*args)
                     if arm in "BCD" and (len(x) < 512 or arm != "B"):
                         k, v = kv.split((768, 512), -1)
@@ -229,8 +232,10 @@ def session(bench, model, pages, state, rows, *, fused=None):
             elapsed = (time.perf_counter() - start) * 1000
             peak = torch.cuda.max_memory_allocated()
         assert hits == [9, 63, 63] and len(logits) == 39
-        if arm in "EFGH":
+        if arm in "EFGHK":
             issued = [(len(s.tokens), s.start + len(s.tokens)) for s in requests if len(s.tokens) >= 128]
+            if arm == "K":
+                issued = [(q, n) for q, n in issued if n % 2]
             if arm in "EG":
                 issued = [(q, n) for q, n in issued if q == 512 and n % 2]
             assert replaced == [shape for shape in issued for _ in range(9)] and replaced
@@ -248,7 +253,7 @@ def session(bench, model, pages, state, rows, *, fused=None):
 
 def measure(seed, total, case, arms, run):
     meta = {}
-    if arms == "AH" and total in UNPADDED:
+    if arms in ("AH", "AK") and total in UNPADDED:
         end = list(replay(total))[-1]
         meta = dict(fixture="unpadded", last_turn=end.turn, last_cap=end.cap, baseline="A")
         meta["sampling"] = "scripted" if case == "session" else "none"
