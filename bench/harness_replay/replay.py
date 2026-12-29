@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import time
 from collections import Counter
 from pathlib import Path
@@ -134,7 +135,9 @@ class Projection:
         )
 
 
-def native(path, context):
+def native(path, context, *, batch=512):
+    if batch < 1:
+        raise ValueError("batch must be positive")
     # Never call the generic service builder. Some revisions select an external executor there.
     try:
         from tokenizers import Tokenizer
@@ -145,7 +148,9 @@ def native(path, context):
         raise SystemExit(f"Native Trio MiMo worker unavailable (#83): {exc}") from exc
     tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
     encoder = Encoders(path)
-    worker = NativeExecutor(path, tokenizer, encoder, context=context, memory=0.8, sessions=1, batch=min(512, context))
+    worker = NativeExecutor(
+        path, tokenizer, encoder, context=context, memory=0.8, sessions=1, batch=min(batch, context)
+    )
     if worker.backend != "native" or worker.model.encode is not encoder:
         worker.shutdown()
         raise SystemExit("Expected native Trio model and media encoder")
@@ -270,14 +275,22 @@ def main():
     parser.add_argument("trace", type=Path)
     parser.add_argument("--native", type=Path, metavar="CHECKPOINT", help="run local Trio instead of offline audit")
     parser.add_argument("--context", type=int, default=32768)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=512, help="native scheduler limit per step")
     parser.add_argument("--live-eos", action="store_true", help="ask for a natural first im_end on quiet turns")
     args = parser.parse_args()
-    worker = native(args.native, args.context) if args.native is not None else None
+    if args.max_num_batched_tokens < 1:
+        parser.error("--max-num-batched-tokens must be positive")
+    worker = native(args.native, args.context, batch=args.max_num_batched_tokens) if args.native is not None else None
     try:
         result = asyncio.run(replay(args.trace, worker, live_eos=args.live_eos))
         if worker is not None:
             result["tokenizer_sha256"] = hashlib.sha256((args.native / "tokenizer.json").read_bytes()).hexdigest()
             result["context"] = args.context
+            result["max_num_batched_tokens"] = worker.batch
+            mode = os.getenv("TRIO_MIMO_ONLINE_PREFILL")
+            result["online_prefill_requested"] = mode in ("1", "fold4", "fold4-b3")
+            result["fold4_requested"] = mode in ("fold4", "fold4-b3")
+            result["fold4_b3_requested"] = mode == "fold4-b3"
         print(json.dumps(result, indent=2, allow_nan=False))
         if result.get("truncated"):
             raise SystemExit(1)

@@ -2,8 +2,9 @@
 
 The [experiment](../../../scripts/mimo_global_tail_bench.py) reuses the
 aligned QK product, in-place normalization and PV from #90 on other query
-counts. Production still selects alignment and the odd-width Triton PV
-only at Q = 160 or 512. In the experiment the last 64-row PV tile can be
+counts. At #93, production selected alignment and the odd-width Triton PV
+only at Q = 160 or 512. The [new live preview path](../mimo-prefill-stalls/README.md)
+also aligns even widths for Q = 235 and 236. In the experiment the last 64-row PV tile can be
 partial. Launching a whole number of tiles by rounding down would omit
 16, 32 or 48 rows per KV head. Round up and mask both the probability
 load and the output store. Full tiles retain the unmasked specialization.

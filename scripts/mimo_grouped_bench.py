@@ -87,7 +87,7 @@ def profile(op, cases, weights):
     kernels = [
         e.device_time_total
         for e in sorted(prof.events(), key=lambda e: e.time_range.start)
-        if e.name == "_project" and e.device_type == torch.autograd.DeviceType.CUDA
+        if e.name in ("_project", "_project_wide") and e.device_type == torch.autograd.DeviceType.CUDA
     ]
     assert len(kernels) == 3 * len(cases), len(kernels)
     return [round(statistics.mean(kernels[i::3]), 3) for i in range(3)]

@@ -30,6 +30,26 @@ The service runs Trio's native image and speech encoders, hybrid MiMo decoder, p
 
 Check `/v1/models` for `trio_executor=native`, `trio_compact_kv=true`, the revision and registered expert layer counts. Registered kernels describe capabilities. Instrument the relevant kernel calls separately to verify which paths ran. The external baseline lives under `bench/baselines/` and cannot be selected by this service.
 
+## Whole-frame prefill
+
+The default step budget stays at 512. For a single 747-position preview,
+use 1024 to prefill the entire frame in one step. On supported B300
+configurations the first command preserves the two panels' projection
+reductions. The second opts into online attention with different BF16
+rounding. Run just one server at a time.
+
+```sh
+TRIO_MIMO_ONLINE_PREFILL=0 .mimo/bin/trio serve XiaomiMiMo/MiMo-V2.6-Flash-RL --pipeline mimo-flash \
+    --context 524288 --sessions 1 --max-num-batched-tokens 1024
+TRIO_MIMO_ONLINE_PREFILL=fold4 .mimo/bin/trio serve XiaomiMiMo/MiMo-V2.6-Flash-RL --pipeline mimo-flash \
+    --context 524288 --sessions 1 --max-num-batched-tokens 1024
+```
+
+The folded kernel requires more than 65,536 prior positions. Raising the
+context limit alone does not provide this history. See the [replay
+protocol](https://github.com/triody-ai/trio-engine/blob/mimo-flash-duplex/bench/harness_replay/README.md#compare-single-frame-prefill)
+for the shape restrictions and quality checks.
+
 ## Retention and replay
 
 A socket owns one resident stream. In projection mode, send `type=project`, an `input_id` starting at zero, `messages` with the entire current transcript and a per-reply `max_tokens`. Wait for `paused` and increment the ID before the next projection. A `{"type":"media_ref","index":0}` content part reuses the first attachment in the previous acknowledged projection, counting images and clips together in wire order. References cannot cross sockets. A new projection can discard stale content, including previous replies. Finish with `type=finish` and the last accepted ID.

@@ -231,6 +231,34 @@ def test_compact_kv_multiple_sessions_and_wraps(tmp_path, budget):
     torch.testing.assert_close(actual, reference, atol=0, rtol=0)
 
 
+def test_paired_prefill_returns_to_single_row_decode(tmp_path, monkeypatch):
+    from trio_engine.models import mimo_native
+
+    cfg, _ = checkpoint(tmp_path)
+    cfg["max_position_embeddings"] = 1024
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    prompts = [[i % 53 for i in range(747)]]
+    expected = run(tmp_path, 512, prompts, compact=True)
+    bind, linear = MiMo.bind, mimo_native._paired_linear
+    shapes = []
+
+    def with_pairing(model, binding):
+        bind(model, binding)
+        model.paired_prefill = True
+
+    def panels(x, weight):
+        shapes.append((len(x), len(weight)))
+        return linear(x, weight)
+
+    monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", "0")
+    monkeypatch.setattr(MiMo, "bind", with_pairing)
+    monkeypatch.setattr(mimo_native, "_paired_linear", panels)
+    assert run(tmp_path, 1024, prompts, compact=True) == expected
+    assert {rows for rows, _ in shapes} == {747}
+    assert sum(width == cfg["n_routed_experts"] for _, width in shapes) == 2
+    assert sum(width == cfg["hidden_size"] for _, width in shapes) >= cfg["num_hidden_layers"]
+
+
 def test_single_row_window_runs_keep_exact_logits_after_wrap_and_reuse(tmp_path, monkeypatch):
     """Exercise the graph inputs and page writes on CPU with statically bound calls."""
     from trio_engine import graph
@@ -269,8 +297,10 @@ def test_single_row_window_runs_keep_exact_logits_after_wrap_and_reuse(tmp_path,
     def with_runs(model, binding):
         # A previous arena's captures must not survive an eager CPU binding.
         model.windows = object()
+        model.paired_prefill = True
         bind(model, binding)
         assert model.windows is None
+        assert not model.paired_prefill
         with monkeypatch.context() as ctx:
             ctx.setattr(graph, "Captured", Replay)
             ctx.setattr(torch.cuda, "graph_pool_handle", lambda: None)

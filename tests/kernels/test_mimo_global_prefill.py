@@ -55,6 +55,12 @@ def test_causal_dispatch(q, n, expected, monkeypatch):
         (512, 32770),
         (160, 32772),
         (160, 65534),
+        (235, 32770),
+        (235, 32772),
+        (235, 32774),
+        (236, 32770),
+        (236, 32772),
+        (236, 32774),
     ],
 )
 def test_causal_prefill_matches_bf16(q, n, monkeypatch):
@@ -74,7 +80,7 @@ def test_causal_prefill_matches_bf16(q, n, monkeypatch):
         assert mimo_global._compile(x.device) is not None
     actual = mimo._attend(x, kv, spec(), mask, None)
     assert torch.equal(ref.view(torch.uint8), actual.view(torch.uint8))
-    if q in (160, 512):
+    if q in (160, 235, 236, 512):
         # Adversarial cancellation exposes changes in BF16 contraction order.
         x[..., 0] = x[..., 127] = 256.0
         kv[:, :768:192] = 256.0
@@ -92,6 +98,29 @@ def test_causal_prefill_matches_bf16(q, n, monkeypatch):
         monkeypatch.delenv("TRIO_REFERENCE_KERNELS")
         actual = mimo._attend(x, kv, spec(), mask, None)
         assert torch.equal(ref.view(torch.uint8), actual.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "q,k,padding",
+    [
+        (235, 32770, 14),
+        (236, 32772, 12),
+        (235, 32773, 0),
+        (236, 32775, 0),
+        (236, 32776, 0),
+        (235, 31998, 0),
+        (234, 32770, 0),
+        (237, 32770, 0),
+    ],
+)
+def test_preview_pitch(q, k, padding):
+    from trio_engine.kernels import mimo_global
+
+    x = torch.empty((q, 4, 16, 192), device="meta", dtype=torch.bfloat16)
+    key = x.new_empty((k, 1280))[:, :768]
+    scores = mimo_global.project(x, key)
+    assert scores.shape == (64, q, k)
+    assert scores.stride(1) == k + padding
 
 
 def test_reference_fallback_when_nvrtc_is_missing(monkeypatch):
@@ -494,3 +523,165 @@ def test_k8_stats_match_native(growth):
     run("A")
     run("K")
     run("P")
+
+
+@pytest.mark.parametrize("q", [513, 747, 748, 1024])
+def test_bounded_preview_tiles_only_scores(q):
+    # Nontrivial cached prefix and odd K, small enough to exercise every row on CPU.
+    s = SimpleNamespace(dim=4, groups=1, heads=1, value_dim=2, window=0)
+    n = q + 27
+    x = torch.randn((q, 1, 4))
+    kv = torch.randn((n, 6))
+    mask = torch.arange(n)[None, :] > torch.arange(n - q, n)[:, None]
+    actual = mimo._attend(x, kv, s, mask, None, bounded=True)
+    expected = mimo._attend(x, kv, s, mask, None)
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q,n", [(513, 16384), (747, 29612), (748, 30370), (1024, 32767)])
+def test_online_causal_suffix(q, n, monkeypatch):
+    from trio_engine.kernels import mimo_online
+
+    # Four keys mark the previous frame and three positions within this frame.
+    # Unmarked keys contribute to the denominator but have zero values.
+    x = torch.zeros((q, 13568), device="cuda", dtype=torch.bfloat16)[:, :12288].view(q, 64, 192)
+    kv = x.new_zeros((n, 1280))
+    amp = torch.arange(64, device=x.device) % 4 + 1
+    x[..., 0] = amp
+    groups = torch.arange(4, device=x.device) + 1
+    markers = (n - q - 1, n - q, n - q + q // 2, n - 1)
+    strengths = (144.0, 152.0, 176.0, 240.0)
+    for i, (pos, value) in enumerate(zip(markers, strengths)):
+        kv[pos, :768].view(4, 192)[:, 0] = value
+        kv[pos, 768:].view(4, 128)[:, i] = groups
+    count = torch.arange(n - q + 1, n + 1, device=x.device)[:, None, None]
+    visible = count > torch.tensor(markers, device=x.device)
+    other = count - visible.sum(-1, keepdim=True)
+    dots = amp[:, None] * torch.tensor(strengths, device=x.device) / (192**0.5)
+    logits = dots.masked_fill(~visible, -torch.inf)
+    p = torch.cat((logits, other.log().expand(q, 64, 1)), -1).softmax(-1)
+    expected = p[..., :4] * groups.repeat_interleave(16)[None, :, None]
+    mask = torch.arange(n, device=x.device)[None, :] >= count[..., 0]
+    calls = []
+    kernel = mimo_online.online
+
+    def observe(rows, cache):
+        calls.append((len(rows), len(cache)))
+        return kernel(rows, cache)
+
+    monkeypatch.setattr(mimo_online, "online", observe)
+    monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", "1")
+    y = mimo._attend(x, kv, spec(), mask, None, bounded=True).view(q, 64, 128).float()
+    assert calls == [(q, n)]
+    torch.testing.assert_close(y[..., :4], expected, atol=0.003, rtol=0.012)
+    assert not torch.count_nonzero(y[..., 4:])
+    assert not torch.count_nonzero(y[..., :4].masked_select(~visible))
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q", [513, 747, 748, 1024])
+def test_online_ring_snapshot(q):
+    from trio_engine.kernels.mimo_online import sliding
+
+    # A complete ring followed by an unaligned initial write and several wraps.
+    start = 301
+    batch = SimpleNamespace(input_ids=torch.empty(q, device="cuda"))
+    rows = list(mimo._rows(batch, [start + q], [0, q], 1, 4, 128, compact=True))
+    x = torch.zeros(q, 14848, device="cuda", dtype=torch.bfloat16)
+    query = x[:, :12288].view(q, 64, 192)
+    current = x[:, 12288:]
+    ring = x.new_zeros((128, 2560))
+    # Every visible key contributes 1/129, including the zero-valued sink.
+    # A pulse at position 96 must disappear exactly at position 224.
+    current[96, 1536:] = 128
+    current[-1, 1536:] = 64
+    y = sliding(query, current, ring, rows, x.new_zeros(64))
+    expected = torch.zeros_like(y)
+    expected[96:224] = 128 / 129
+    expected[-1] = 64 / 129
+    torch.testing.assert_close(y, expected, atol=0.005, rtol=0)
+    index = torch.arange(start + q - 128, start + q, device=x.device) % 128
+    assert torch.equal(ring[index], current[-128:])
+
+
+@pytest.mark.parametrize(
+    "value,enabled", [("0", False), ("unknown", False), ("1", True), ("fold4", True), ("fold4-b3", True)]
+)
+def test_online_mode(monkeypatch, value, enabled):
+    monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", value)
+    assert mimo._online_prefill() is enabled
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q,past", [(513, 65536), (747, 65537), (768, 131072), (769, 131073), (1024, 523264)])
+def test_folded_prefix_and_causal_boundary(monkeypatch, q, past):
+    from trio_engine.kernels import mimo_folded, mimo_online
+
+    if torch.backends.cudnn.version() != 92400:
+        pytest.skip("requires cuDNN 9.24.0")
+    monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", "fold4")
+    original = mimo_folded.folded
+    calls = []
+
+    def observe(query, cache):
+        calls.append(len(cache))
+        return original(query, cache)
+
+    monkeypatch.setattr(mimo_folded, "folded", observe)
+    torch.manual_seed(993)
+    n = q + past
+    query = torch.randn(q, 13568, device="cuda", dtype=torch.bfloat16)[:, :12288].view(q, 64, 192)
+    kv = torch.randn(n, 1280, device="cuda", dtype=torch.bfloat16)
+    y = mimo_online.online(query, kv)
+    assert calls == ([n] if past > 65536 else [])
+    assert y.is_contiguous() and y.shape == (q, 8192) and torch.isfinite(y).all()
+    at = torch.tensor([0, q // 2, q - 1], device=query.device)
+    for group in range(4):
+        heads = slice(group * 16, (group + 1) * 16)
+        x = query[at, heads].float()
+        k = kv[:, group * 192 : (group + 1) * 192].float()
+        v = kv[:, 768 + group * 128 : 896 + group * 128].float()
+        scores = x @ k.T / 192**0.5
+        scores.masked_fill_(torch.arange(n, device=x.device) > past + at[:, None, None], -torch.inf)
+        ref = scores.softmax(-1) @ v
+        actual = y.view(q, 64, 128)[at, heads].float()
+        assert torch.linalg.vector_norm(actual - ref) < 0.01 * torch.linalg.vector_norm(ref)
+    kv[-1, :768].zero_()
+    kv[-1, 768:] = 1024
+    changed = mimo_online.online(query, kv)
+    assert torch.equal(y[:-1].view(torch.uint8), changed[:-1].view(torch.uint8))
+    assert not torch.equal(y[-1], changed[-1])
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@pytest.mark.parametrize("q,past", [(748, 196608), (768, 196609), (769, 196609), (747, 520385), (748, 521142)])
+def test_folded_history_batch(monkeypatch, q, past):
+    from trio_engine.kernels import mimo_online
+
+    if not torch.backends.cudnn.enabled or torch.backends.cudnn.version() != 92400:
+        pytest.skip("requires cuDNN 9.24.0")
+    torch.manual_seed(713)
+    query = torch.randn(q, 13568, device="cuda", dtype=torch.bfloat16)[:, :12288].view(q, 64, 192)
+    kv = torch.randn(q + past, 1280, device="cuda", dtype=torch.bfloat16)
+    monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", "fold4")
+    reference = mimo_online.online(query, kv)
+    calls = []
+    dense = torch.ops.aten._scaled_dot_product_cudnn_attention
+    op = dense.default
+
+    def observe(x, *args, **kwargs):
+        calls.append(len(x))
+        return op(x, *args, **kwargs)
+
+    monkeypatch.setattr(dense, "default", observe)
+    monkeypatch.setenv("TRIO_MIMO_ONLINE_PREFILL", "fold4-b3")
+    y = mimo_online.online(query, kv)
+    blocks = (past - 1) // 65536
+    assert calls == ([3] * (blocks // 3) + [1] * (blocks % 3) if q <= 768 else [1] * blocks)
+    assert torch.equal(y.view(torch.int16), reference.view(torch.int16))
+    kv[-1, :768].zero_()
+    kv[-1, 768:] = 1024
+    changed = mimo_online.online(query, kv)
+    assert torch.equal(y[:-1].view(torch.int16), changed[:-1].view(torch.int16))
+    assert not torch.equal(y[-1], changed[-1])
