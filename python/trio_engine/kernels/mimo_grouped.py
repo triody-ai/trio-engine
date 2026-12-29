@@ -121,31 +121,46 @@ def _project(
     UpScale=None,
     UpOut=None,
     Split=None,
+    MERGE: tl.constexpr = False,
 ):
     group = tl.program_id(1)
     expert = tl.load(Experts + group).to(tl.int64)
     if expert >= 256:
         return
     order = Order + group * 32
-    narrow = tl.load(order + 16) == pairs
-    for trim in tl.static_range(2):
-        if narrow == trim:
-            m = tl.arange(0, 32 >> trim)
+    ROWS: tl.constexpr = 64 if MERGE else 32
+    if MERGE:
+        tl.static_assert(Split is None)
+        # Groups of an expert are contiguous. Beyond 32 previous groups,
+        # the lookback saturates and we process a single group.
+        prior = group - 1 - tl.arange(0, 32)
+        before = tl.load(Experts + prior, mask=prior >= 0, other=256)
+        offset = tl.sum((before == expert).to(tl.int32), 0)
+        if offset % 2 != 0:
+            return
+        other_expert = tl.load(Experts + group + 1, mask=group + 1 < tl.num_programs(1), other=256)
+        merge_next = (offset < 32) & (other_expert == expert)
+        trim_count = tl.where(merge_next, 0, 1 + (tl.load(order + 16) == pairs).to(tl.int32))
+    else:
+        trim_count = tl.load(order + 16) == pairs
+    for trim in tl.static_range(3 if MERGE else 2):
+        if trim_count == trim:
+            m = tl.arange(0, ROWS >> trim)
             pair = tl.load(order + m)
             column = tl.program_id(0)
             n = column * BN + tl.arange(0, BN)
             valid = pair < pairs
             if Split is not None:
-                a0 = tl.zeros((BN, 32 >> trim), tl.float32)
-                u0 = tl.zeros((BN, 32 >> trim), tl.float32)
+                a0 = tl.zeros((BN, ROWS >> trim), tl.float32)
+                u0 = tl.zeros((BN, ROWS >> trim), tl.float32)
                 left = tl.load(Split + expert)
                 right = tl.load(Split + 256 + expert)
                 split = tl.where(pair < 512 * 8, left, right) != 0
             # Preserve the cuBLAS reduction order for the expert's whole routed population.
             for part in tl.static_range(PARTS):
-                acc = tl.zeros((BN, 32 >> trim), tl.float32)
+                acc = tl.zeros((BN, ROWS >> trim), tl.float32)
                 if Up is not None:
-                    up_acc = tl.zeros((BN, 32 >> trim), tl.float32)
+                    up_acc = tl.zeros((BN, ROWS >> trim), tl.float32)
                 if Split is not None and part == 1:
                     # Continue accumulating the unsplit rows in their original
                     # FP32 accumulators. Only the split rows start from zero.
@@ -278,6 +293,8 @@ def direct(x, ids, mix, weights, *, paired=False):
     gw, uw = matrix(gate, 128), matrix(up, 128)
     # Gate and up use 128-column tiles. Down uses 256. Both produce 16 tiles.
     grid = (16, len(experts))
+    # Four-warp split-K gate/up spills at 64 rows on SM103.
+    merge = not paired and 514 <= len(x) <= 1024
     for parts, selected in launches:
         _project[grid](
             x,
@@ -296,13 +313,28 @@ def direct(x, ids, mix, weights, *, paired=False):
             us,
             u,
             split,
+            MERGE=merge and parts == 1,
             num_warps=4,
             num_stages=3,
         )
     h = torch.nn.functional.silu(g, inplace=True) * u
     y = x.new_empty((pairs, 4096))
     _project[grid](
-        h, matrix(down, 256), ds, order, experts, y, pairs, 4096, 2048, ds.stride(0), 256, 1, num_warps=4, num_stages=3
+        h,
+        matrix(down, 256),
+        ds,
+        order,
+        experts,
+        y,
+        pairs,
+        4096,
+        2048,
+        ds.stride(0),
+        256,
+        1,
+        MERGE=merge,
+        num_warps=4,
+        num_stages=3,
     )
     out = torch.empty_like(x)
     _combine[(len(x), 4)](y, mix, out, 4096, 8, 1024, enable_fp_fusion=False)

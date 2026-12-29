@@ -174,3 +174,40 @@ def test_wide_grouped_preserves_old_reductions():
         chunks = zip(x.split(512), ids.split(512), mix.split(512))
         ref = torch.cat([mimo_grouped.direct(*args, views) for args in chunks])
         assert torch.equal(y.view(torch.uint8), ref.view(torch.uint8))
+
+
+@pytest.mark.skipif(not B300, reason="requires B300")
+@torch.inference_mode()
+def test_grouped_wide_tiles_match_original_groups(monkeypatch):
+    from trio_engine.kernels import mimo_grouped
+
+    if not mimo_grouped.supported(torch.device("cuda"), wide=True):
+        pytest.skip("unrecognized cuBLAS reduction")
+    torch.manual_seed(933)
+    views = mimo._expert_views(bank(256, 4096, 2048, "cuda"), NAME, 256, 4096, 2048)
+    project = mimo_grouped._project
+    flags = []
+
+    class Unmerged:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                flags.append(kwargs.pop("MERGE"))
+                return project[grid](*args, **kwargs, MERGE=False)
+
+            return launch
+
+    for q in (512, 513, 514, 747, 748, 1024):
+        x = torch.randn((q, 4096), device="cuda", dtype=torch.bfloat16)
+        mix = torch.rand(q, 8, device="cuda")
+        # Maximum legal run and nonuniform remainders on high-offset experts.
+        rows = torch.arange(q, device="cuda")[:, None]
+        cols = torch.arange(8, device="cuda")[None, :]
+        counts = torch.where(cols == 0, q, cols * 33)
+        ids = cols + torch.where(rows < counts, 248, 0)
+        actual = mimo_grouped.direct(x, ids, mix, views)
+        flags.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(mimo_grouped, "_project", Unmerged())
+            expected = mimo_grouped.direct(x, ids, mix, views)
+        assert flags == [q >= 514, False, q >= 514]
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
