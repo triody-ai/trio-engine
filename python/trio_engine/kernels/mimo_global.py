@@ -31,7 +31,7 @@ template<bool add> __device__ float reduce(float a) {
 }
 
 union Four { unsigned long long bits; B x[4]; };
-extern "C" __global__ __launch_bounds__(1024) void normalize(B *base, int k, int q, int pitch) {
+extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, int q, int pitch) {
     // Assign columns like ATen ilpReduce on FP32 storage, including the short first vector.
     long long row = (long long)blockIdx.x * pitch;
     int offset = row & 3, t = threadIdx.x;
@@ -41,6 +41,7 @@ extern "C" __global__ __launch_bounds__(1024) void normalize(B *base, int k, int
     int end = limit - (limit - begin) % 4096;
     float m = -__int_as_float(0x7f800000);
     if (offset && t >= offset) m = widen(p[t]);
+    #pragma unroll 8
     for (int i = begin + 4*t; i < end; i += 4096) {
         Four v;
         v.bits = *(unsigned long long*)(p+i);
@@ -59,6 +60,7 @@ extern "C" __global__ __launch_bounds__(1024) void normalize(B *base, int k, int
     B *src = base + row - shift;
     float sum = 0;
     if (shift && t >= shift) sum = expf(scaled(src[t]) - m);
+    #pragma unroll 8
     for (int i = start + 4*t; i < stop; i += 4096) {
         Four v;
         v.bits = *(unsigned long long*)(p+i);
@@ -73,6 +75,7 @@ extern "C" __global__ __launch_bounds__(1024) void normalize(B *base, int k, int
     sum = reduce<true>(sum);
 
     if (offset && t >= offset) p[t] = narrow(expf(scaled(p[t]) - m) / sum);
+    #pragma unroll 8
     for (int i = begin + 4*t; i < end; i += 4096) {
         Four v;
         v.bits = *(unsigned long long*)(p+i);
