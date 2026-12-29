@@ -88,3 +88,60 @@ def online(q, kv):
     _stream[grid](q, big, tail, p, t, n, k, splits, 128, num_warps=8, num_stages=2)
     _merge[(n * 16,)](p, t, y, splits, 8, num_warps=4)
     return y
+
+
+@triton.jit(do_not_specialize=["Q"], do_not_specialize_on_alignment=["Q"])
+def _swa(X, KV, Sink, Y, Q, M: tl.constexpr):
+    # Each CTA covers M/8 adjacent rows of one KV head inside a 128-row native subtile.
+    job = tl.program_id(0)
+    g = job % 8
+    x = tl.arange(0, M)
+    r = (job // 8) * (M // 8) + x // 8
+    h = g * 8 + x % 8
+    base = (job // 8) * (M // 8) // 128 * 128
+    n = 127 + tl.minimum(128, Q - base)
+    d = tl.arange(0, 128)
+    e = tl.arange(0, 64)
+    c = tl.arange(0, 256)
+    src = X + r * 14848 + h * 192
+    a = tl.load(src[:, None] + d[None, :], r[:, None] < Q, 0.0)
+    b = tl.load(src[:, None] + 128 + e[None, :], r[:, None] < Q, 0.0)
+    k = KV + (base + c) * 2560 + g * 192
+    l = tl.load(k[:, None] + d[None, :], c[:, None] < n, 0.0)
+    m = tl.load(k[:, None] + 128 + e[None, :], c[:, None] < n, 0.0)
+    raw = tl.dot(a, tl.trans(l))
+    raw = tl.dot(b, tl.trans(m), raw)
+    logits = (raw.to(tl.bfloat16).to(tl.float32) * 0.07216878364870322).to(tl.bfloat16).to(tl.float32)
+    age = r[:, None] - base + 127 - c[None, :]
+    logits = tl.where((age >= 0) & (age < 128), logits, -float("inf"))
+    sink = tl.load(Sink + h).to(tl.float32)
+    logits = tl.where(c[None, :] == n, sink[:, None], logits)
+    dif = logits - tl.max(logits, 1)[:, None]
+    z = tl.exp(dif)
+    p = z / tl.sum(z, 1)[:, None]
+    p = tl.where(c[None, :] < n, p, 0.0).to(tl.bfloat16)
+    col = c
+    v = KV + (base + col) * 2560 + 1536 + g * 128
+    vals = tl.load(v[:, None] + d[None, :], (col[:, None] >= 0) & (col[:, None] < n), 0.0)
+    out = tl.dot(p, vals)
+    tl.store(Y + (r * 64 + h)[:, None] * 128 + d[None, :], out, r[:, None] < Q)
+
+
+def sliding(q, current, ring, rows, sink):
+    # Snapshot the old ring first. No intermediate tile is visible to another
+    # sequence, so only the final window has to reach the persistent ring.
+    prior = rows[0][1][1]
+    write = torch.cat([address[2] for _, address, _ in rows])[-128:]
+    kv = torch.cat((ring[prior], current))
+    ring[write] = current[-128:]
+    out = q.new_empty((len(q), 8192))
+    _swa[(triton.cdiv(len(q), 8) * 8,)](q, kv, sink, out, len(q), 64, num_warps=8)
+    return out
+
+
+def warm(device):
+    # One specialization per kernel. No model state or random generator.
+    x = torch.zeros((128, 13568), device=device, dtype=torch.bfloat16)
+    online(x[:, :12288].view(128, 64, 192), x.new_zeros((16384, 1280)))
+    slab = x.new_zeros((128, 14848))
+    _swa[(128,)](slab, x.new_zeros((255, 2560)), x.new_zeros((64,)), x.new_empty((128, 8192)), 128, 64, num_warps=8)

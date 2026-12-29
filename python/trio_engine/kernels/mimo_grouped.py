@@ -120,6 +120,7 @@ def _project(
     Up=None,
     UpScale=None,
     UpOut=None,
+    Split=None,
 ):
     group = tl.program_id(1)
     expert = tl.load(Experts + group).to(tl.int64)
@@ -134,11 +135,22 @@ def _project(
             column = tl.program_id(0)
             n = column * BN + tl.arange(0, BN)
             valid = pair < pairs
+            if Split is not None:
+                a0 = tl.zeros((BN, 32 >> trim), tl.float32)
+                u0 = tl.zeros((BN, 32 >> trim), tl.float32)
+                left = tl.load(Split + expert)
+                right = tl.load(Split + 256 + expert)
+                split = tl.where(pair < 512 * 8, left, right) != 0
             # Preserve the cuBLAS reduction order for the expert's whole routed population.
             for part in tl.static_range(PARTS):
                 acc = tl.zeros((BN, 32 >> trim), tl.float32)
                 if Up is not None:
                     up_acc = tl.zeros((BN, 32 >> trim), tl.float32)
+                if Split is not None and part == 1:
+                    # Continue accumulating the unsplit rows in their original
+                    # FP32 accumulators. Only the split rows start from zero.
+                    acc = tl.where(split[None, :], 0.0, a0)
+                    up_acc = tl.where(split[None, :], 0.0, u0)
                 for tile in range(0, K // PARTS, 128):
                     base = tile + part * (K // PARTS)
                     k = base + tl.arange(0, 128)
@@ -154,6 +166,9 @@ def _project(
                     a0 = acc
                     if Up is not None:
                         u0 = up_acc
+                elif Split is not None:
+                    a0 = tl.where(split[None, :], a0 + acc, acc)
+                    u0 = tl.where(split[None, :], u0 + up_acc, up_acc)
                 else:
                     a0 = a0 + acc
                     if Up is not None:
@@ -223,7 +238,7 @@ def warm_routes(device, *, wide=False):
         _align_prefill(ids, 32)
 
 
-def direct(x, ids, mix, weights):
+def direct(x, ids, mix, weights, *, paired=False):
     """SM103. One or two FP32 dot products per gate and up row, then an unsplit down."""
     x = x.contiguous()
     ids, perm = ids.sort()
@@ -231,7 +246,19 @@ def direct(x, ids, mix, weights):
     (gate, gs), (up, us), (down, ds) = weights
     pairs = ids.numel()
     order, experts, half = _align_prefill(ids, 32)
-    mask = half[experts].bool()
+    # Preserve the per-expert reduction order of the previous 512-row
+    # scheduler step and its tail, while reading the weights only once.
+    split = None
+    if paired:
+        assert 514 <= len(x) <= 1024
+        split = torch.empty((2, 256), dtype=torch.int32, device=x.device)
+        start = torch.empty_like(split[0])
+        for i, part in enumerate(ids.split(512)):
+            _prefix[(1,)](part, start, split[i], part.numel(), 4096, 32, num_warps=8)
+        launches = ((2, experts),)
+    else:
+        mask = half[experts].bool()
+        launches = ((1, torch.where(mask, 256, experts)), (2, torch.where(mask, experts, 256)))
 
     def matrix(w, columns):
         return TensorDescriptor.from_tensor(w.view(torch.int32), [1, columns, 16])
@@ -241,7 +268,7 @@ def direct(x, ids, mix, weights):
     gw, uw = matrix(gate, 128), matrix(up, 128)
     # Gate and up use 128-column tiles. Down uses 256. Both produce 16 tiles.
     grid = (16, len(experts))
-    for parts, selected in ((1, torch.where(mask, 256, experts)), (2, torch.where(mask, experts, 256))):
+    for parts, selected in launches:
         _project[grid](
             x,
             gw,
@@ -258,6 +285,7 @@ def direct(x, ids, mix, weights):
             uw,
             us,
             u,
+            split,
             num_warps=4,
             num_stages=3,
         )

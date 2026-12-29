@@ -275,7 +275,12 @@ def _table(device):
     return torch.stack((values[byte & 15], values[byte >> 4]), dim=1)
 
 
-def _swiglu(x, weights, name, table):
+def _paired_linear(x, weight):
+    # Preserve both cuBLAS algorithms while sharing the 48-layer traversal.
+    return torch.cat([F.linear(part, weight) for part in x.split(512)])
+
+
+def _swiglu(x, weights, name, table, linear=F.linear):
     def project(hidden, proj):
         key = name + proj + "_proj.weight"
         w = weights[key]
@@ -284,7 +289,7 @@ def _swiglu(x, weights, name, table):
             blocks = table[w.long()].view(*scales.shape, 32)
             factors = torch.exp2(scales.float() - 127)
             w = (blocks * factors[..., None]).flatten(1).to(x.dtype)
-        return F.linear(hidden, w)
+        return linear(hidden, w)
 
     return project(F.silu(project(x, "gate")) * project(x, "up"), "down")
 
@@ -375,11 +380,12 @@ def _prefill_layers(c, device, dtype, weights, *, views=None, wide=False):
     return layers
 
 
-def _mlp(x, weights, name, c, table, decoder=None, *, prefill=None):
+def _mlp(x, weights, name, c, table, decoder=None, *, prefill=None, paired=False):
+    linear = _paired_linear if paired else F.linear
     if name + "gate.weight" not in weights:
-        return _swiglu(x, weights, name, table)
+        return _swiglu(x, weights, name, table, linear)
     top = c["num_experts_per_tok"]
-    scores = F.linear(x.float(), weights[name + "gate.weight"]).sigmoid()
+    scores = linear(x.float(), weights[name + "gate.weight"]).sigmoid()
     # The correction bias affects membership only.
     ids = (scores + weights[name + "gate.e_score_correction_bias"]).topk(top, sorted=False).indices
     mix = scores.gather(1, ids)
@@ -392,6 +398,8 @@ def _mlp(x, weights, name, c, table, decoder=None, *, prefill=None):
         return decode(x, ids, mix, matrices)
     if prefill is not None and 2 <= len(x) <= 1024:
         project, matrices = prefill
+        if paired:
+            return project(x, ids, mix, matrices, paired=True)
         return project(x, ids, mix, matrices)
     # Project all rows of each active expert together, without one-hot masks.
     counts = torch.bincount(ids.flatten(), minlength=scores.shape[1]).tolist()
@@ -481,6 +489,7 @@ class MiMo(Stepper):
         self.cfg = Config(c["max_position_embeddings"], (c["eos_token_id"],))
         self.dtype = dtype
         self.prefillers = {}
+        self.paired_prefill = False
         self.decoders = {}
         self.expert_graphs = {}
         self.tpp = tokens_per_page
@@ -516,6 +525,17 @@ class MiMo(Stepper):
         self.prefillers = _prefill_layers(
             self.c, b.device, self.dtype, self.weights, views=views, wide=self.manifest.max_num_batched_tokens > 512
         )
+        if self.manifest.max_num_batched_tokens > 512 and self.compact_kv and self.prefillers:
+            try:
+                from ..kernels import mimo_grouped
+            except ImportError:
+                pass
+            else:
+                self.paired_prefill = all(fn is mimo_grouped.direct for fn, _ in self.prefillers.values())
+                if self.paired_prefill and os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "1":
+                    from ..kernels.mimo_online import warm
+
+                    warm(b.device)
         self.rope = select("rope", b.device)
         self.norm = select("rms_norm", b.device)
         pages = b.arena.pages(b.kv_class, (self.tpp, self.width), self.dtype)
@@ -584,8 +604,9 @@ class MiMo(Stepper):
         local, full = iter(windows), iter(self.layers)
         return [next(local if s.window else full) for s in self.specs]
 
-    def _attention(self, x, slots, layer, spec, name, rows, angles):
-        qkv = F.linear(x, self.weights[name + "qkv_proj.weight"])
+    def _attention(self, x, slots, layer, spec, name, rows, angles, *, paired=False):
+        linear = _paired_linear if paired else F.linear
+        qkv = linear(x, self.weights[name + "qkv_proj.weight"])
         q, k, v = qkv.split((spec.heads * spec.dim, spec.groups * spec.dim, spec.groups * spec.value_dim), dim=-1)
         q, k = (t.view(len(x), -1, spec.dim) for t in (q, k))
         d = spec.rotary
@@ -597,6 +618,24 @@ class MiMo(Stepper):
         current = qkv[:, -spec.kv :]
         sink = self.weights.get(name + "attention_sink_bias")
         if self.compact_kv and spec.window:
+            if (
+                self.paired_prefill
+                and os.getenv("TRIO_MIMO_ONLINE_PREFILL") == "1"
+                and 512 < len(q) <= 1024
+                and len(layer) == 1
+                and len(rows[0][1][1]) == 127
+                and (spec.window, spec.heads, spec.groups, spec.dim, spec.value_dim) == (128, 64, 8, 192, 128)
+                and sink is not None
+                and sink.is_contiguous()
+                and sink.shape == (64,)
+                and q.stride() == (14848, 192, 1)
+                and sink.dtype == q.dtype == torch.bfloat16
+                and not torch.are_deterministic_algorithms_enabled()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                from ..kernels.mimo_online import sliding
+
+                return linear(sliding(q, current, layer[0], rows, sink), self.weights[name + "o_proj.weight"])
             result = []
             for span, (i, prior, write), mask in rows:
                 # Read the previous tail before writing a tile of up to one
@@ -641,7 +680,7 @@ class MiMo(Stepper):
                     else:
                         kv = layer[address]
                     result.append(_attend(q[span], kv, spec, mask, sink, bounded=self.compact_kv))
-        return F.linear(torch.cat(result), self.weights[name + "o_proj.weight"])
+        return linear(torch.cat(result), self.weights[name + "o_proj.weight"])
 
     @torch.inference_mode()
     def forward(self, batch: ArBatch, feeds=(), *, steps=()):
@@ -669,13 +708,20 @@ class MiMo(Stepper):
                     for _, address, _ in spans:
                         chunk = address[0]
                         torch._assert_async(((chunk >= 0) & (chunk < len(self.layers[0]))).all())
+        # A one-row tail would have used the separate decode kernels.
+        paired = (
+            self.paired_prefill
+            and len(lengths) == 1
+            and 514 <= len(x) <= 1024
+            and os.getenv("TRIO_MIMO_ONLINE_PREFILL") != "1"
+        )
         angles = {s: s.angles(batch.positions) for s in rows}
         eps = self.c["layernorm_epsilon"]
         layers = self._session_layers(steps) if self.compact_kv else self.layers
         for i, (spec, layer) in enumerate(zip(self.specs, layers, strict=True)):
             name = f"model.layers.{i}."
             h = self.norm(x, w[name + "input_layernorm.weight"], eps)
-            x = x + self._attention(h, slots, layer, spec, name + "self_attn.", rows[spec], angles[spec])
+            x = x + self._attention(h, slots, layer, spec, name + "self_attn.", rows[spec], angles[spec], paired=paired)
             h = self.norm(x, w[name + "post_attention_layernorm.weight"], eps)
             if len(h) == 1 and i in self.expert_graphs:
                 graph = self.expert_graphs[i]
@@ -683,7 +729,14 @@ class MiMo(Stepper):
                 x = x + graph()
             else:
                 x = x + _mlp(
-                    h, w, name + "mlp.", self.c, self.table, self.decoders.get(i), prefill=self.prefillers.get(i)
+                    h,
+                    w,
+                    name + "mlp.",
+                    self.c,
+                    self.table,
+                    self.decoders.get(i),
+                    prefill=self.prefillers.get(i),
+                    paired=paired,
                 )
         if not batch.sampling.rows:
             return None
