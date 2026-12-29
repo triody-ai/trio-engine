@@ -38,11 +38,11 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
     B *p = base + row - offset;
     // Left padding on even widths will become a zero gap in the PV reduction.
     int lead = k % 2 == 0 ? pitch - k : 0;
-    if (lead) {
-        if (t < lead) p[t] = 0xff80;
-        __syncthreads();
-    }
-    int limit = k + offset + lead, visible = limit - q + 1 + blockIdx.x % q;
+    int limit = k + offset + lead;
+    if (t < lead) p[t] = 0xff80;
+    // Mask at most q-1 future columns once, outside all three row scans.
+    if (t + 1 + blockIdx.x % q < q) p[limit-1-t] = 0xff80;
+    __syncthreads();
     int begin = offset ? 1024 : 0;
     int end = limit - (limit - begin) % 4096;
     float m = -__int_as_float(0x7f800000);
@@ -52,9 +52,9 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
         Four v;
         v.bits = *(unsigned long long*)(p+i);
         #pragma unroll
-        for (int j = 0; j < 4; ++j) if (i+j < visible) m = fmaxf(m, widen(v.x[j]));
+        for (int j = 0; j < 4; ++j) m = fmaxf(m, widen(v.x[j]));
     }
-    for (int i = end+t; i < visible; i += 1024) m = fmaxf(m, widen(p[i]));
+    for (int i = end+t; i < limit; i += 1024) m = fmaxf(m, widen(p[i]));
     m = scaled(narrow(reduce<false>(m)));
 
     // Max and write use a physically aligned load. Only FP32 addition order
@@ -62,7 +62,6 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
     const int shift = (blockIdx.x * k) & 3;
     const int start = shift ? 1024 : 0;
     const int stop = k + shift - (k + shift - start) % 4096;
-    const int bound = k + shift - q + 1 + blockIdx.x % q;
     B *src = base + row + lead - shift;
     int delta = (shift - lead - offset) & 3;
     float sum = 0;
@@ -76,9 +75,9 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
             v.bits = (prev >> (64-16*delta)) | (v.bits << (16*delta));
         }
         #pragma unroll
-        for (int j = 0; j < 4; ++j) if (i+j < bound) sum += expf(scaled(v.x[j]) - m);
+        for (int j = 0; j < 4; ++j) sum += expf(scaled(v.x[j]) - m);
     }
-    for (int i = stop+t; i < bound; i += 1024) sum += expf(scaled(src[i]) - m);
+    for (int i = stop+t; i < k+shift; i += 1024) sum += expf(scaled(src[i]) - m);
     sum = reduce<true>(sum);
 
     if (offset && t >= offset) p[t] = narrow(expf(scaled(p[t]) - m) / sum);
@@ -88,12 +87,12 @@ extern "C" __global__ __launch_bounds__(1024, 2) void normalize(B *base, int k, 
         v.bits = *(unsigned long long*)(p+i);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            v.x[j] = i+j < visible ? narrow(expf(scaled(v.x[j]) - m) / sum) : 0;
+            v.x[j] = narrow(expf(scaled(v.x[j]) - m) / sum);
         }
         *(unsigned long long*)(p+i) = v.bits;
     }
     for (int i = end+t; i < limit; i += 1024)
-        p[i] = i < visible ? narrow(expf(scaled(p[i]) - m) / sum) : 0;
+        p[i] = narrow(expf(scaled(p[i]) - m) / sum);
     if (lead) {
         // Match the leading partial 64-key tile before the aligned inner product.
         __syncthreads();

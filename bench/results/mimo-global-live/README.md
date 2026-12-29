@@ -25,9 +25,18 @@ the key count to a multiple of eight for QK. On odd widths, also pair
 each eight input features with eight zeros. This retains the product
 grouping observed on the pinned stack. The softmax uses the original
 logical row length and emulates the alignment of each unpadded row for
-FP32 summation. PV multiplies only the original columns and transposes
-the output. Transposing the probabilities would move up to 32 GiB per
-layer for one preview chunk.
+FP32 summation. The PV product preserves the original reduction order,
+including the leading partial tile, and transposes the small output.
+Transposing the probabilities would move up to 32 GiB per layer for
+one preview chunk.
+
+Even key counts with an unaligned stride use left padding to a multiple
+of 16. After normalization, move the first `K % 64` weights to the front
+and insert zeros after them. Insert the same zeros in V. This avoids
+moving any other weights. Odd counts use a Triton kernel that widens
+each group of eight terms to sixteen in registers after accounting for
+the leading `K % 32` inputs. This avoids materializing a second matrix
+of up to 64 GiB. Missing Triton leaves the odd PV step on PyTorch.
 
 This path targets SM103, torch 2.14.0+cu130, 64 BF16 heads, 192 key channels,
 128 to 512 query positions, and 16,384 to 524,288 keys. Other cases,
@@ -37,7 +46,53 @@ The loader uses a private PyTorch API, so the version check is intentional.
 An unavailable compiler or module loader leaves the scores untouched and
 uses the original PyTorch path. A launch error propagates to the caller.
 
-## Layout experiments
+## Causal masking
+
+The normalized row has at most 511 future columns. Initialize only those
+to negative infinity before computing the maximum. The three scans then
+run without checking a causal predicate on every value. With [two warm
+alternating pairs](mask.jsonl) per length and single-token decode held
+fixed, the mean full-window prefill fell from 810 ms to 762 ms. At 90%,
+it fell from 1,023 ms to 981 ms. All 14,647,296 sampled logits matched.
+
+## PV and occupancy experiments
+
+[A launch-configuration comparison](occupancy.jsonl) tested the original
+single-row kernel against an eightfold unroll and a launch bound of two
+1,024-thread blocks per SM. Two alternating pairs at capacity lowered
+mean prefill from 993 to 963 ms. At 90%, it fell from 1,264 to 1,236 ms.
+All 7,323,648 sampled logits matched byte for byte.
+
+[The PV screen](value-screen.jsonl) includes 62 normalization and output
+comparisons on even widths and ten odd-width cases that compare five Triton
+tile shapes. The screen also exercises the integrated contraction on 98
+combinations of chunk size and key count. Half the rows of each case use
+large, cancelling values. All output bits matched the PyTorch comparison.
+For 512 queries and 471,689 keys, the median of three warm PV samples
+fell from 33.24 ms to 20.13 ms with a 128 by 128 tile. For 160 queries
+and 471,849 keys, a 64 by 128 tile lowered it from 26.08 ms to 15.82 ms.
+The expanded timing excludes allocating and populating the expanded
+matrix, so it cannot measure the cost of that alternative.
+
+[Two alternating native decoder pairs](value.jsonl) per length compared
+the PV layout with the previous revision, holding single-token decode
+fixed. Both `q1` and `candidate` checked all logits against a common
+baseline. At each length, 24 sampled tensors of 152,576 logits per
+variant were byte-identical. Times below are means in milliseconds.
+
+| Positions | Prior prefill | New prefill | Prior whole | New whole |
+|---:|---:|---:|---:|---:|
+| 32,499 | 200 | 189 | — | — |
+| 163,840 | 388 | 338 | 606 | 555 |
+| 471,859 | 1,233 | 1,018 | 1,584 | 1,369 |
+| 524,288 | 961 | 805 | 1,328 | 1,172 |
+
+The short case had a large first-use decode outlier. Its full turn
+is omitted. A B300 run also passed the 30 tests of the combined kernel
+suite. The script at the bottom reproduces the single-layer checks
+without requiring the other PRs.
+
+## Earlier layout experiments
 
 [Single-layer checks](layouts.jsonl) include random values at seed 831
 and cancellation stress at seed 1729. Each measured pair alternates
