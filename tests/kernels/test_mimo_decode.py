@@ -475,3 +475,25 @@ def test_route_preserves_ties_and_fp32_weights_across_replays():
         actual, weights = graph()
         assert torch.equal(actual, ordered)
         assert torch.equal(weights.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3), reason="B300")
+@torch.inference_mode()
+def test_paged_decode():
+    from trio_engine.kernels.mimo_decode import paged_decode
+
+    torch.manual_seed(955)
+    layer = torch.randn((4096, 32, 4, 1600), device="cuda", dtype=torch.bfloat16)[..., 160:1440]
+    q = torch.randn((1, 13568), dtype=layer.dtype, device="cuda")[:, :12288].view(1, 64, 192)
+    pages = torch.randperm(131072, device="cuda")
+    for n in (61441, 65534, 65536, 262145, 524287, 524288):
+        pos = torch.arange(n, device="cuda")
+        page = pages[pos // 4].int()
+        address = (page // 32, page % 32, pos % 4)
+        actual = paged_decode(q, layer, address)
+        keys, values = layer[address].split((768, 512), -1)
+        scores = torch.bmm(q.float().view(4, 16, 192), keys.view(n, 4, 192).permute(1, 2, 0).float())
+        weights = (scores * 192**-0.5).softmax(-1)
+        expected = torch.bmm(weights, values.view(n, 4, 128).transpose(0, 1).float()).view(1, 8192)
+        assert actual.shape == expected.shape and actual.dtype == q.dtype
+        assert (actual.float() - expected).norm() < 0.01 * expected.norm()

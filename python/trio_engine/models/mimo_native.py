@@ -783,9 +783,8 @@ class MiMo(Stepper):
                 address = rows[0][1]
                 n = address[0].numel()
                 product = _global_pv(n)
-                use_pv = (
-                    product is not None
-                    and (spec.heads, spec.groups, spec.dim, spec.value_dim) == (64, 4, 192, 128)
+                supported = (
+                    (spec.heads, spec.groups, spec.dim, spec.value_dim) == (64, 4, 192, 128)
                     and sink is None
                     and torch.__version__ == "2.14.0+cu130"
                     and torch.version.cuda == "13.0"
@@ -794,7 +793,19 @@ class MiMo(Stepper):
                     and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
                     and not os.environ.get("CUBLAS_WORKSPACE_CONFIG")
                 )
-                if use_pv:
+                if (
+                    supported
+                    and 61441 <= n <= 524288
+                    and os.environ.get("TRIO_MIMO_PAGED_DECODE") == "1"
+                    and q.dtype == layer.dtype == torch.bfloat16
+                    and layer.stride(-1) == 1
+                    and q.is_contiguous()
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    from ..kernels.mimo_decode import paged_decode
+
+                    result = [paged_decode(q, layer, address)]
+                elif supported and product is not None:
                     scores, values = project(q, layer, address)
                     weights = F.softmax(scores.mul_(spec.dim**-0.5), dim=-1, dtype=torch.float32).to(q.dtype)
                     result = [product(weights, values)]
