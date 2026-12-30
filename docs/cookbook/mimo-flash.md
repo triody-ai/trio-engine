@@ -50,6 +50,18 @@ context limit alone does not provide this history. See the [replay
 protocol](https://github.com/triody-ai/trio-engine/blob/mimo-flash-duplex/bench/harness_replay/README.md#compare-single-frame-prefill)
 for the shape restrictions and quality checks.
 
+## Long-context decode
+
+Set `TRIO_MIMO_PAGED_DECODE=1` before starting the native worker to opt
+into split-K global attention for single-token steps from 61,441 through
+524,288 visible positions. This option is independent of the prefill
+settings. It targets B300 with PyTorch 2.14.0+cu130 and the default
+non-deterministic BF16 settings. Unset the variable to use the original
+reduction order.
+
+The fused kernel changes rounding. Review the [decode comparison](https://github.com/triody-ai/trio-engine/blob/mimo-flash-duplex/bench/results/mimo-decode/q1-paged.md)
+and evaluate free generation on your workload before adopting it.
+
 ## Retention and replay
 
 A socket owns one resident stream. In projection mode, send `type=project`, an `input_id` starting at zero, `messages` with the entire current transcript and a per-reply `max_tokens`. Wait for `paused` and increment the ID before the next projection. A `{"type":"media_ref","index":0}` content part reuses the first attachment in the previous acknowledged projection, counting images and clips together in wire order. References cannot cross sockets. A new projection can discard stale content, including previous replies. Finish with `type=finish` and the last accepted ID.
