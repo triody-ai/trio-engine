@@ -240,3 +240,81 @@ def project(q, layer, address):
         v[n % 64 : n % 64 + pad].zero_()
     _project[(triton.cdiv(n, 32), 4)](q, layer, s, v, *address, n, pad, *layer.stride()[:3], n % 2 != 0, num_warps=1)
     return s, v
+
+
+@triton.jit(do_not_specialize=["n", "span"], do_not_specialize_on_alignment=["n", "span"])
+def _paged_split(
+    Q, L, P, Stat, A, B, C, n, span, S0: tl.constexpr, S1: tl.constexpr, S2: tl.constexpr, BLOCK: tl.constexpr
+):
+    pid = tl.program_id(0)
+    g = pid % 4
+    part = pid // 4
+    head = g * 16 + tl.arange(0, 16)
+    d = tl.arange(0, 128)
+    e = tl.arange(0, 64)
+    q0 = tl.load(Q + head[:, None] * 192 + d[None, :])
+    q1 = tl.load(Q + head[:, None] * 192 + 128 + e[None, :])
+    top = tl.full((16,), -float("inf"), tl.float32)
+    den = tl.full((16,), 0.0, tl.float32)
+    acc = tl.full((16, 128), 0.0, tl.float32)
+    start = part * span
+    end = tl.minimum(n, start + span)
+    for pos in tl.range(start, end, BLOCK):
+        i = pos + tl.arange(0, BLOCK)
+        off = (
+            tl.load(A + i, i < n, 0).to(tl.int64) * S0
+            + tl.load(B + i, i < n, 0).to(tl.int64) * S1
+            + tl.load(C + i, i < n, 0).to(tl.int64) * S2
+        )
+        k0 = tl.load(L + off[:, None] + g * 192 + d[None, :], i[:, None] < n, 0.0)
+        k1 = tl.load(L + off[:, None] + g * 192 + 128 + e[None, :], i[:, None] < n, 0.0)
+        v = tl.load(L + off[:, None] + 768 + g * 128 + d[None, :], i[:, None] < n, 0.0)
+        s = tl.dot(q0, tl.trans(k0))
+        s = tl.dot(q1, tl.trans(k1), s)
+        # log2(e) / sqrt(192) converts scaled logits to base two.
+        s = tl.where(i[None, :] < n, s * 0.10411754627697264, -float("inf"))
+        peak = tl.maximum(top, tl.max(s, 1))
+        gain = tl.exp2(top - peak)
+        p = tl.exp2(s - peak[:, None])
+        den = den * gain + tl.sum(p, 1)
+        acc = tl.dot(p.to(tl.bfloat16), v, acc * gain[:, None])
+        top = peak
+    r = head * (tl.num_programs(0) // 4) + part
+    tl.store(P + r[:, None] * 128 + d[None, :], acc)
+    tl.store(Stat + r * 2, top)
+    tl.store(Stat + r * 2 + 1, den)
+
+
+@triton.jit(do_not_specialize=["count"], do_not_specialize_on_alignment=["count"])
+def _paged_merge(P, Stat, Y, count, N: tl.constexpr, D: tl.constexpr):
+    # One full reduction per output strip, no serial inner loop.
+    pid = tl.program_id(0)
+    h = pid // (128 // D)
+    d = (pid % (128 // D)) * D + tl.arange(0, D)
+    idx = tl.arange(0, N)
+    off = h * count + idx
+    m = tl.load(Stat + 2 * off, idx < count, -float("inf"))
+    z = tl.load(Stat + 2 * off + 1, idx < count, 0.0)
+    x = tl.load(P + off[:, None] * 128 + d[None, :], idx[:, None] < count, 0.0)
+    w = tl.exp2(m - tl.max(m, 0))
+    tl.store(Y + h * 128 + d, tl.sum(x * w[:, None], 0) / tl.sum(z * w, 0))
+
+
+def paged_decode(q, layer, address):
+    """One BF16 query, 16 heads sharing each of four paged KV groups.
+
+    Split the sequence into at most 256 stripes, each a whole number of
+    64-token tiles. Only the final tile can be short. Keep the maxima,
+    denominators and unnormalized values in FP32 through the merge.
+    """
+    n = address[0].numel()
+    span = triton.cdiv(n, 256 * 64) * 64
+    count = triton.cdiv(n, span)
+    partial = q.new_empty((64, count, 128), dtype=torch.float32)
+    stats = q.new_empty((64, count, 2), dtype=torch.float32)
+    out = q.new_empty((1, 8192))
+    _paged_split[(count * 4,)](
+        q, layer, partial, stats, *address, n, span, *layer.stride()[:3], 64, num_warps=2, num_stages=2
+    )
+    _paged_merge[(512,)](partial, stats, out, count, 256, 16, num_warps=4)
+    return out
