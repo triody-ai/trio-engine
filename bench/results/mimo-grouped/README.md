@@ -67,7 +67,7 @@ to the last eight experts the projection kernels regressed at Q2 (83.62 to
 padding even when no second half exists. The entire direct calls fell
 16.07% and 15.81%, respectively, including host launch gaps. Peak extra
 storage reached 127.83 MiB for Q2. Q1024 uniform direct time fell 18.01%.
-Q1024 is an operator probe only. Production dispatch still requires 2 to
+Q1024 was an operator probe only. That revision dispatched 2 to
 512 rows.
 
 ## Reproduction
@@ -90,3 +90,44 @@ The 22,644 timed output matrices in the samples all matched the baseline
 byte for byte. All six native tests passed, including comparisons against
 independent reference paths for counts 1 to 512, packed weight offsets
 above 2 GiB and odd byte strides for the gate/up scale bank.
+
+## Unpaired fold4 previews after #112
+
+An independent A/B on B300 compares the wide implementation shipped in
+63f5ceb with the existing packed gate/up path. Only the dispatch guard
+changes. These are **milliseconds for 47 layers or one executor request**.
+Each cell gives the wide and packed medians, respectively.
+
+| New positions | Grouped direct | Engine prefill | Native TTFT | TTFT reduction |
+|---|---:|---:|---:|---:|
+| 747 | 48.080 → 44.179 | 105.624 → 100.588 | 127.178 → 123.631 | 2.79% |
+| 748 | 47.986 → 44.121 | 107.052 → 102.461 | 131.112 → 127.503 | 2.75% |
+
+[Raw samples](preview.json) record alternating A/B then B/A order.
+Each shape has seven CUDA event pairs for direct calls on the captured
+activations, routes, mix and checkpoint weights, then five request pairs
+(`pairs` contains variant, first token ms, engine prefill ms). All 14 direct
+and 10 TTFT pairs improved. TTFT savings ranged from 2.82 to 4.75 ms.
+All 47 layer outputs and all 152,576 first-step logits matched byte for byte.
+The sampler input was checked, with one generated token per request.
+
+The separate CUDA profiles sum the three projections in the order above.
+At Q747 the sum fell from 44.033 to 39.748 ms with another 1.516 ms
+to pack scales. At Q748 it fell from 43.946 to 39.694 ms with 1.514 ms
+to pack. Each profile ran once per variant. The unprofiled direct timings
+include packing and all other work such as route alignment.
+
+Use native MiMo-V2.6-Flash-RL 9ab15d2 with compact KV, four tokens per page,
+batch budget 1024, media graphs off and `TRIO_MIMO_ONLINE_PREFILL=fold4`.
+The probe used the capture with SHA-256
+`5a4d6c28439e8b10d384c9225362eed2193ed96026ffe630ffeeb6f867afda32`.
+Prefill the 3,871-token header before each request. Use the first blue-square
+calibration image (zero-based cut 6, final message, part 5, 1024 × 662,
+672 encoded positions) with its metadata and a click instruction. Q748
+adds a newline before this Q747 packet. Release session state after each
+request. This is one image and one short cached prefix on a warm executor.
+It excludes network time, cold JIT, long-context effects and task quality.
+
+The packed path uses 128 MiB temporary storage. Peak memory for this
+preview was not isolated. Paired reductions, other wide sizes and other
+online modes (including `fold4-b3`) keep their prior paths.
