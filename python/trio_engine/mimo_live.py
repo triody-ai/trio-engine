@@ -234,6 +234,10 @@ class NativeExecutor:
             self.engine.add(self.model)
             self.model.check_live_capacity(self.engine, self.graph, limit=context)
             if self.engine.device.type == "cuda":
+                from .models.mimo_media import Encoders
+
+                if isinstance(encode, Encoders) and encode.warm_audio is not None:
+                    self.pool.submit(encode.warm_audio).result()
                 if self.model.paired_prefill and os.getenv("TRIO_MIMO_ONLINE_PREFILL") in ("fold4", "fold4-b3"):
                     # The executor steps on a different thread from bind.
                     # cuDNN's plan cache is thread-local.

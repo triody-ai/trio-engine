@@ -197,6 +197,73 @@ def _tile_vision(visual, source, *, tiled=True):
         block.attn = _ScreenAttention(block.attn, source._apply_rotary_pos_emb_vision, band).eval()
 
 
+class _AudioAttention(torch.nn.Module):
+    """Keep the pinned projection and rotary semantics. Bucket only single-clip SDPA."""
+
+    tile = 128
+    limit = 3 * tile
+
+    def __init__(self, attn, rotate):
+        super().__init__()
+        self.attn, self.rotate = attn, rotate
+
+    def _attention(self, q, k, v):
+        a = self.attn
+        # Both supported masks are causal. Real queries cannot see a padded key.
+        mask = a._build_attn_mask(q.size(2), q.device, q.dtype)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=a.scaling)
+
+    @torch.inference_mode()
+    def warmup(self):
+        a = self.attn
+        for rows in range(self.tile, self.limit + 1, self.tile):
+            qkv = a.q_proj.weight.new_zeros((3, 1, a.num_heads, rows, a.head_dim))
+            self._attention(*qkv.unbind())
+
+    def forward(self, hidden_states, cu_seqlens, max_seqlen, rope_position_embeddings=None):
+        a, n = self.attn, len(hidden_states)
+        if cu_seqlens.numel() != 2 or not 0 < n <= self.limit or n != max_seqlen:
+            return a(hidden_states, cu_seqlens, max_seqlen, rope_position_embeddings)
+        q, k, v = (proj(hidden_states).view(n, a.num_heads, a.head_dim) for proj in (a.q_proj, a.k_proj, a.v_proj))
+        if rope_position_embeddings is not None:
+            q, k = self.rotate(q, k, *rope_position_embeddings)
+
+        def padded(t):
+            x = t.transpose(0, 1)[None]
+            pad = -n % self.tile
+            return F.pad(x, (0, 0, 0, pad)) if pad else x.contiguous()
+
+        out = self._attention(padded(q), padded(k), padded(v))
+        return a.out_proj(out[0, :, :n].transpose(0, 1).reshape(n, -1))
+
+
+def _tile_audio(encoder, source, device, dtype):
+    if (
+        os.getenv("TRIO_MIMO_TILED_AUDIO") != "1"
+        or os.getenv("TRIO_REFERENCE_KERNELS")
+        or dtype != torch.bfloat16
+        or torch.device(device).type != "cuda"
+        or torch.cuda.get_device_capability(device) != (10, 3)
+        or not encoder.layers
+    ):
+        return None
+    for layer in encoder.layers:
+        a = layer.self_attn
+        if not a.causal or (a.num_heads, a.head_dim) != (16, 64) or a.window_size not in ((128, 0), (-1, -1)):
+            return None
+    masks = {}
+    for layer in encoder.layers:
+        a = layer.self_attn
+        layer.self_attn = _AudioAttention(a, source._at_apply_rotary_pos_emb).eval()
+        masks.setdefault(a.window_size, layer.self_attn)
+
+    def warmup():
+        for block in masks.values():
+            block.warmup()
+
+    return warmup
+
+
 class Encoders:
     def __init__(self, path, device="cuda", dtype=torch.bfloat16, *, eager=False):
         from torchaudio.transforms import MelSpectrogram, Resample
@@ -213,6 +280,7 @@ class Encoders:
         audio = path / "audio_tokenizer"
         codec = source.MiMoAudioTokenizer(source.MiMoAudioTokenizerConfig(**loader.config(audio)))
         self.codec = _load(codec, audio, ["model.safetensors"], device, dtype)
+        self.warm_audio = _tile_audio(self.codec.encoder, source, device, dtype)
         self.mel = MelSpectrogram(sample_rate=24000, n_fft=960, hop_length=240, n_mels=128, power=1.0)
         self.resample = Resample(16000, 24000)
         self.graphs = None
