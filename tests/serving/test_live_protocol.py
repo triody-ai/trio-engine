@@ -838,6 +838,69 @@ def rotate(window, revision):
     return dict(type="window.rotate", commit_id=f"{window}:rotate", window=window + 1, base_revision=revision)
 
 
+@pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("boundary", ["resume", "rotate"])
+def test_windowed_jpeg_repair_after_cancel(client, boundary):
+    client.worker.mode = "cancel"
+    a, b, c = map(jpeg, ["red", "blue", "green"])
+    first, second, third = ["image/jpeg:" + hashlib.sha256(raw).hexdigest() for raw in (a, b, c)]
+
+    def visual(window, n, key, revision, policy="none"):
+        image = dict(item(n), parts=[dict(type="image", media_id=key)])
+        return commit(n, window=window, commit_id=f"{window}:{n}", base_revision=revision, items=[image], policy=policy)
+
+    with ExitStack() as stack:
+        ws = stack.enter_context(client.websocket_connect(URL, headers=AUTH))
+        ready = start(ws, dict(OPEN, required=["window_retention", "jpeg_deflate_v1"]))
+        ws.send_bytes(jpeg_upload(a, first))
+        read(ws, "media.ready")
+        credits = ws.receive_json()
+        ws.send_json(visual(1, 1, first, "r0"))
+        read(ws, "input.accepted")
+        read(ws, "input.committed")
+        applied = read(ws, "input.applied")
+
+        ws.send_bytes(jpeg_upload(b, second, base=a))
+        assert read(ws, "media.ready")["media_id"] == second
+        flow = ws.receive_json()
+        assert flow["available_bytes"] == credits["available_bytes"] - len(b)
+        assert flow["available_objects"] == credits["available_objects"] - 1
+        ws.send_json(visual(1, 2, second, applied["revision"], "required"))
+        for kind in ("input.accepted", "input.committed", "response.started", "input.applied", "output.delta"):
+            event = read(ws, kind)
+        cancel = dict(type="response.cancel", response_id=event["response_id"])
+        ws.send_json(cancel)
+        done = read(ws, "response.done")
+        assert done["outcome"] == "cancelled"
+
+        window, n, revision = 1, 3, done["revision"]
+        if boundary == "resume":
+            ws = stack.enter_context(client.websocket_connect(URL, headers=AUTH))
+            resumed = start(ws, dict(resume(ready, done["event_id"]), commit_ids=["1:2"]))
+            assert resumed["settled_commit_ids"] == ["1:2"]
+            done = dict(done, writer_id=resumed["writer_id"])
+        else:
+            ws.send_json(dict(rotate(1, revision), media_ids=[second]))
+            window, n, revision = 2, 1, read(ws, "window.ready")["revision"]
+        ws.send_json(cancel)
+        assert read(ws, "response.done") == done
+
+        request = visual(window, n, third, revision)
+        ws.send_json(request)
+        read(ws, "input.accepted")
+        ws.send_bytes(jpeg_upload(c, third, base=b, window=window))
+        assert read(ws, "media.missing")["media_ids"] == [third]
+        ws.send_bytes(jpeg_upload(c, third, window=window))
+        read(ws, "media.ready")
+        ws.send_json(request)
+        read(ws, "input.accepted")
+        read(ws, "input.committed")
+        result = read(ws, "input.applied")
+        ws.send_json(request)
+        assert read(ws, "input.applied") == result
+        assert len(client.worker.calls) == 3
+
+
 def test_window_retention_crosses_session_limits(client):
     with client.websocket_connect(URL, headers=AUTH) as ws:
         ready = start(ws, WINDOWED)
