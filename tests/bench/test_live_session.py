@@ -179,3 +179,17 @@ def test_desktop_scope_uses_current_image_pixels(grid):
         move = grid.ACTION.fullmatch(result.text)
         u, v = map(int, move.groups())
         assert (u // 64, v // 56) == (x, y)
+
+
+def test_receipt_echo_is_not_a_greeting(grid, client):
+    with connection(client) as socket:
+        live = grid.Session(socket)
+        live.open()
+        for raw in ("你好", '{"role":"user","seq":2,"text":"你好"}'):
+            live.submit([dict(type="text", text=raw)], "auto")
+            reply, _ = live.settle()
+            assert "你好" in reply.text
+            echo = json.dumps(dict(role="computer", text=reply.text), ensure_ascii=False, separators=(",", ":"))
+            live.submit([dict(type="text", text=echo)], "auto")
+            result, done = live.settle()
+            assert not result.text and done["outcome"] == "silent"

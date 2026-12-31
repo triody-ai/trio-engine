@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,10 +15,24 @@ from trio_engine.mimo import Live, application
 from trio_engine.models.mimo_input import AUDIO, IM_END_ID, IMAGE
 
 
+def greeting(turn):
+    # Taco renders tool receipts and typed input together. Ignore quoted commands.
+    if turn.lstrip().startswith("你好"):
+        return True
+    for start in re.finditer(r'\{"role":"user",', turn):
+        try:
+            item, _ = json.JSONDecoder().raw_decode(turn, start.start())
+        except json.JSONDecodeError:
+            continue
+        if not item.get("resultOf") and str(item.get("text", "")).strip().startswith("你好"):
+            return True
+    return False
+
+
 def decide(prompt, media, pixels):
     # A receipt without fresh pixels never authorizes clicking the last image again.
     turn = prompt.rsplit("<|im_start|>user\n", 1)[-1]
-    if "你好" in turn or (AUDIO in turn and any(samples.any() for samples, _ in media["audio"][-turn.count(AUDIO) :])):
+    if greeting(turn) or (AUDIO in turn and any(samples.any() for samples, _ in media["audio"][-turn.count(AUDIO) :])):
         return "text1 white 12 42,60:你好"
     if IMAGE in turn:
         image = media["image"][-1]
