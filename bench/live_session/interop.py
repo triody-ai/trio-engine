@@ -189,6 +189,7 @@ def probe_controls(port, model, token=None):
         session.reject(dict(type="input.commit"), "invalid_id")
         session.reject(dict(first, commit_id="unknown", after_commit_id="absent"), "dependency_failed")
         first["base_revision"] = session.revision
+        session.reject(dict(first, type="input.unknown"), "unknown_event")
         session.reject(dict(first, after_commit_id="absent"), "revision_conflict")
         rejected = dict(item, parts=[dict(type="text", text="never stage this")])
         session.reject(dict(first, policy="unsupported", items=[rejected]), "invalid_policy")
