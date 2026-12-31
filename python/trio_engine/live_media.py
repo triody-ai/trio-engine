@@ -109,6 +109,7 @@ class Media:
         self.data: dict[str, bytes] = {}
         self.changed = asyncio.Event()
         self.reserved = 0
+        self.identities = {}
 
     def put(self, header, block):
         key = identifier(header.get("media_id"))
@@ -142,10 +143,19 @@ class Media:
         if obj.received < size:
             return None
         raw = b"".join(obj.blocks[pos] for pos in sorted(obj.blocks))
-        if digest and digest != hashlib.sha256(raw).hexdigest():
+        fingerprint = hashlib.sha256(raw).hexdigest()
+        prior = self.identities.get(key)
+        if (
+            (digest and digest != fingerprint)
+            or (prior and prior != (mime, fingerprint))
+            or (not prior and len(self.identities) >= MAX_ITEMS)
+        ):
             del self.uploads[key]
             self.reserved -= size
-            raise Fault("digest_mismatch")
+            if digest and digest != fingerprint:
+                raise Fault("digest_mismatch")
+            raise Fault("media_conflict" if prior else "media_capacity")
+        self.identities[key] = (mime, fingerprint)
         obj.ready_at = time.monotonic()
         self.data[key] = raw
         obj.blocks.clear()
@@ -174,6 +184,7 @@ class Media:
         if rebind is None:
             return self, ready_at
         new = Media()
+        new.identities = self.identities
         for k in rebind:
             new.data[k], new.uploads[k] = self.data[k], self.uploads[k]
             new.reserved += len(new.data[k])

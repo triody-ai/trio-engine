@@ -12,7 +12,7 @@ from collections import deque
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from .live_media import (
     MAX_BLOCK,
@@ -221,6 +221,8 @@ class Session:
         self.send(
             "flow.update",
             available_bytes=MAX_MEDIA - self.media.reserved,
+            available_objects=1024 - len(self.media.uploads),
+            retention="window",
             available_batches=PIPELINE - len(self.pending),
             context_remaining=max(0, self.live.context - self.used),
             **self.progress(),
@@ -390,6 +392,7 @@ class Session:
         media, last_media = await self.media.wait(items, rebind)
         start = max(job.submitted, last_media)
         timeout = integer(msg.get("max_queue_ms", 30000), 0, 300000)
+        prepare = time.monotonic()
         history = await asyncio.to_thread(base.append, items, media.data, generate=generate, history=rotate)
         positions = self.live.count(history.prompt)
         if positions + (limit if generate else 0) > self.live.context:
@@ -404,9 +407,13 @@ class Session:
         if 1000 * (time.monotonic() - start) >= timeout:
             raise Fault("deadline_exceeded", retry=True, committed=False)
         self.live.active += 1
+        stats = dict(
+            prompt_tokens=positions,
+            queue_ms=round(1000 * (prepare - start), 3),
+            input_prepare_ms=round(1000 * (time.monotonic() - prepare), 3),
+        )
         try:
             if not generate:
-                stats = {"prompt_tokens": positions}
                 if positions:
                     async for _ in self.live.generate(history.prompt, 1, silent=True, owner=self.owner, result=stats):
                         pass
@@ -425,7 +432,6 @@ class Session:
             if not rotate:
                 for item in items:
                     self.staged_bytes -= len(json.dumps(self.staged.pop(item["seq"])))
-            if not rotate:
                 self.send("input.committed", record=True, commit_id=job.key, **self.progress())
             if not generate:
                 self.applied = through
@@ -446,7 +452,7 @@ class Session:
                 input_revision=self.revision,
                 through_seq=through,
             )
-            self.generation = asyncio.create_task(self.generate(job, history, limit))
+            self.generation = asyncio.create_task(self.generate(job, history, limit, stats))
             try:
                 await self.generation
             except asyncio.CancelledError:
@@ -480,10 +486,9 @@ class Session:
             **({"first_eos_id": stats["first_eos_id"]} if outcome == "silent" else {}),
         )
 
-    async def generate(self, job, history, limit):
+    async def generate(self, job, history, limit, stats):
         index = 0
         chunks = []
-        stats = {}
         outcome, reason = "failed", "error"
         ids = dict(commit_id=job.key, response_id=job.response)
         applied = False
@@ -646,4 +651,5 @@ class Hub:
 
         with suppress(WebSocketDisconnect, OSError, asyncio.CancelledError):
             await self.run(receive, ws.send_json)
-            await ws.close()
+            if ws.application_state is WebSocketState.CONNECTED and ws.client_state is WebSocketState.CONNECTED:
+                await ws.close()

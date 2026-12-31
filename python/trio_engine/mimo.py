@@ -62,6 +62,7 @@ def generation_stats(stats):
             fields[key] = value
     for key in (
         "render_ms",
+        "media_host_ms",
         "first_token_ms",
         "engine_queue_ms",
         "engine_prefill_ms",

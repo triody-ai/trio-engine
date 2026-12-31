@@ -59,7 +59,9 @@ class ProjectedMiMo(MiMo):
         self.pads = {self.c[k + "_token_id"]: k for k in ("image", "audio")}
 
     def _encode(self, kind, value, turn):
+        start = perf_counter()
         hidden = self.encode(kind, value)
+        turn.stats["media_host_ms"] = turn.stats.get("media_host_ms", 0.0) + (perf_counter() - start) * 1000
         if hidden.ndim != 2 or not len(hidden) or hidden.shape[1] != self.c["hidden_size"]:
             raise ValueError("invalid MiMo encoder output")
         turn.stats["encoded_images" if kind == "image" else "encoded_clips"] += 1

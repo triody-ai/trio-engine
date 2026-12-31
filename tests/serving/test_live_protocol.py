@@ -257,14 +257,14 @@ def test_pending_capacity_deadlines_and_dependency_failure(client):
         assert len(client.worker.calls) == 1
 
 
-def packet(raw, offset=0, end=None, key="a", digest=None):
+def packet(raw, offset=0, end=None, key="a", digest=None, window=1):
     head = json.dumps(
         dict(
             type="media.put",
             offset=offset,
             total_bytes=len(raw),
             mime_type="image/png",
-            window=1,
+            window=window,
             media_id=key,
             sha256=digest or hashlib.sha256(raw).hexdigest(),
         )
@@ -326,3 +326,46 @@ def test_media_gap_repair_conflicts_rotation_and_isolation(client):
         ws.send_json(commit(items=[visual]))
         read(ws, "input.accepted")
         assert read(ws, "media.missing")["media_ids"] == ["a"]
+
+
+def test_rejected_resume_does_not_unbind_live_writer(client):
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        ready = start(ws)
+        for fields, code in [
+            ({"commit_ids": [None]}, "invalid_id"),
+            ({"revision": "r99"}, "revision_conflict"),
+            ({"event_id": 1}, "invalid_integer"),
+        ]:
+            with client.websocket_connect(URL, headers=AUTH) as rejected:
+                rejected.send_json(dict(resume(ready), **fields))
+                assert read(rejected, "error")["code"] == code
+        ws.send_json(commit(policy="none"))
+        for k in ("input.accepted", "input.committed", "input.applied"):
+            assert read(ws, k)["writer_id"] == ready["writer_id"]
+
+
+def test_retries_cannot_rewrite_input_after_deadline(client):
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws)
+        msg = commit(max_queue_ms=0)
+        ws.send_json(msg)
+        read(ws, "input.accepted")
+        error = read(ws, "error")
+        assert error["code"] == "deadline_exceeded" and error["committed"] is False
+        ws.send_json(dict(msg, max_queue_ms=100))
+        assert read(ws, "error")["code"] == "commit_conflict"
+        assert not client.worker.calls
+
+
+def test_old_media_reupload_verifies_identity_after_rotation(client):
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws)
+        ws.send_bytes(packet(b"original"))
+        read(ws, "media.ready")
+        ws.send_json(dict(type="window.rotate", base_revision="r0", window=2, commit_id="rot", items=[]))
+        assert read(ws, "window.ready")["window"] == 2
+        ws.send_bytes(packet(b"different", window=2))
+        assert read(ws, "error")["code"] == "media_conflict"
+        ws.send_bytes(packet(b"original", window=2))
+        assert read(ws, "media.ready")["window"] == 2
+        assert not client.worker.calls
