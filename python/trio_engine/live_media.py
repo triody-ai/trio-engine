@@ -6,8 +6,12 @@ import asyncio
 import hashlib
 import json
 import time
+import zlib
 from dataclasses import dataclass, field
 
+JPEG_DEFLATE = "jpeg_deflate_v1"
+JPEG_LIMIT = 256 << 10
+JPEG_SLICE = 12 << 10
 MAX_HEADER = 4096
 MAX_BLOCK = 65536
 MAX_OBJECT = 8 << 20
@@ -84,6 +88,29 @@ def items_by_seq(items, history=False):
     return result
 
 
+def restore_jpeg(base: bytes, payload: bytes, size: int) -> bytes | None:
+    """Decode a single packet of length-prefixed raw DEFLATE streams."""
+    parts = []
+    pos = 0
+    for i in range(0, size, JPEG_SLICE):
+        end = i + JPEG_SLICE + 2048
+        count = int.from_bytes(payload[pos : pos + 2], "big")
+        pos += 2
+        if not count or pos + count > len(payload):
+            return None
+        want = min(size - i, JPEG_SLICE)
+        try:
+            inflater = zlib.decompressobj(-15, zdict=base[max(0, end - 32768) : end])
+            data = inflater.decompress(payload[pos : pos + count], want + 1)
+        except zlib.error:
+            return None
+        if len(data) != want or not inflater.eof or inflater.unused_data or inflater.unconsumed_tail:
+            return None
+        pos += count
+        parts.append(data)
+    return b"".join(parts) if pos == len(payload) else None
+
+
 @dataclass
 class Upload:
     mime: str
@@ -92,6 +119,7 @@ class Upload:
     blocks: dict[int, bytes] = field(default_factory=dict)
     received: int = 0
     ready_at: float = 0.0
+    jpeg_scope: tuple[object, str] | None = None
 
     def missing(self):
         start = 0
@@ -111,6 +139,9 @@ class Media:
         self.reserved = 0
         self.identities = {}
         self.content_addressed = content_addressed
+        self.jpeg_writer = None
+        self.jpeg_base = None
+        self.repair = None
 
     def available_objects(self):
         free = 1024 - len(self.uploads)
@@ -120,6 +151,19 @@ class Media:
         if remaining < 1024:
             remaining -= sum(k not in self.identities for k in self.uploads)
         return min(free, remaining)
+
+    def bind_writer(self, negotiated):
+        # Allocate a fresh scope even when a resume keeps all media IDs.
+        self.jpeg_writer = object() if negotiated else None
+        self.jpeg_base = None
+        self.repair = None
+
+    def applied(self, items):
+        if self.jpeg_writer is None:
+            return
+        images = [p["media_id"] for item in items for p in item["parts"] if p["type"] == "image"]
+        if images:
+            self.jpeg_base = images[0] if len(images) == 1 else None
 
     def put(self, header, block):
         key = identifier(header.get("media_id"))
@@ -136,16 +180,39 @@ class Media:
             source, _, suffix = key.partition(":track:")
             if source != str(header.get("window")) or not suffix:
                 raise Fault("stale_window")
+        scope = None
+        if self.jpeg_writer is not None and "jpeg_scope" in header and mime == "image/jpeg" and size <= JPEG_LIMIT:
+            scope = (self.jpeg_writer, identifier(header["jpeg_scope"]))
+        encoded = "encoding" in header
+        if encoded and (header["encoding"] != JPEG_DEFLATE or not scope or not digest or offset or len(block) >= size):
+            raise Fault("invalid_media_encoding")
         obj = self.uploads.get(key)
         if obj is None:
             if key not in self.identities and not self.available_objects():
                 raise Fault("media_capacity")
             if size + self.reserved > MAX_MEDIA or len(self.uploads) >= 1024:
                 raise Fault("media_capacity")
-            obj = self.uploads[key] = Upload(mime, size, digest)
-            self.reserved += size
         elif (mime, size, digest) != (obj.mime, obj.size, obj.digest):
             raise Fault("media_conflict")
+        if encoded:
+            if key in self.data:
+                return key
+            base = self.uploads.get(self.jpeg_base)
+            raw = None
+            if base and base.jpeg_scope == scope and base.digest and base.digest == header.get("base_sha256"):
+                raw = restore_jpeg(self.data[self.jpeg_base], block, size)
+            if raw is None or hashlib.sha256(raw).hexdigest() != digest:
+                # A failed packet never reserves the ID, size or digest. Wake
+                # a pending commit for full repair even if control arrived first.
+                self.repair = key
+                self.changed.set()
+                return None
+            block = raw
+        if obj is None:
+            obj = self.uploads[key] = Upload(mime, size, digest, jpeg_scope=scope)
+            self.reserved += size
+        if self.repair == key:
+            self.repair = None
         end = offset + len(block)
         if key in self.data:
             if self.data[key][offset:end] != block:
@@ -155,6 +222,8 @@ class Media:
             return None
         if len(obj.blocks) >= 4096 or any(offset < pos + len(b) and pos < end for pos, b in obj.blocks.items()):
             raise Fault("media_conflict")
+        if obj.jpeg_scope != scope:
+            obj.jpeg_scope = None
         obj.blocks[offset] = block
         obj.received += len(block)
         if obj.received < size:
@@ -188,12 +257,17 @@ class Media:
             ids = rebind
         deadline = asyncio.get_running_loop().time() + timeout
         while missing := ids.difference(self.data):
+            if self.repair in missing:
+                self.repair = None
+                break
             self.changed.clear()
             try:
                 await asyncio.wait_for(self.changed.wait(), deadline - asyncio.get_running_loop().time())
             except asyncio.TimeoutError:
-                ranges = {k: list(self.uploads[k].missing())[:32] for k in missing if k in self.uploads}
-                raise Fault("missing_media", retry=True, media_ids=sorted(missing), ranges=ranges) from None
+                break
+        if missing:
+            ranges = {k: list(self.uploads[k].missing())[:32] for k in missing if k in self.uploads}
+            raise Fault("missing_media", retry=True, media_ids=sorted(missing), ranges=ranges)
         for item in items:
             for part in item["parts"]:
                 if part["type"] in ("image", "audio") and MIME[self.uploads[part["media_id"]].mime] != part["type"]:

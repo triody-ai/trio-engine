@@ -178,6 +178,37 @@ picture as PNG or a contiguous span as WAV. Missing timestamps fail closed.
 Use binary objects for original, byte-exact screenshots. The optional RTP
 binding requires a compatible aiortc timestamp mapper.
 
+### Optional JPEG dictionaries
+
+Set `TRIO_LIVE_JPEG_DEFLATE=1` before starting the native MiMo server or
+pass `jpeg_deflate=True` to `application`. Request `jpeg_deflate_v1` in
+`session.open.optional`. Use it only if `session.ready.capabilities`
+includes that name. The default server configuration leaves it off.
+
+1. Choose an opaque `jpeg_scope` ID for the current capture source and
+   authorization. Send the full first JPEG with this field on each
+   `media.put` chunk. Change the ID and send a full image on a source,
+   permission, writer or window change.
+2. Use only the most recent single image confirmed by `input.applied`.
+   Text and audio alone do not change the base. Multiple images clear it.
+   Both JPEGs must fit within 256 KiB each.
+3. Keep the full target's `media_id`, `total_bytes` and hex `sha256`.
+   Send one binary `media.put` at offset zero with the same `jpeg_scope`,
+   `encoding="jpeg_deflate_v1"` and the previous JPEG's hex `base_sha256`.
+   Fall back to the full JPEG if the payload cannot save a chunk.
+4. On a missing base or failed reconstruction, the pending commit reports
+   `media.missing`. Resend the full JPEG under the same identity, without
+   `encoding` or `base_sha256`, then retry the same commit.
+
+Split the target into successive 12,288-byte slices. The final slice can
+be shorter. At each target offset `i`, set `end = i + 12288 + 2048` and
+use dictionary `previous[max(0, end - 32768):end]` (Python slice semantics).
+Encode each slice independently as raw DEFLATE. Prefix each compressed
+slice with its byte length as an unsigned big-endian 16-bit integer.
+Concatenate the prefixed slices. The receiver verifies exact lengths,
+stream boundaries and the target digest. Flow credits count the restored
+JPEG bytes.
+
 ## Recovery, accounting and verification
 
 Save the last contiguous replayable `event_id`, revision and pending IDs.
