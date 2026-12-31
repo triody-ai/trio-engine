@@ -175,3 +175,36 @@ def test_selected_tracks(monkeypatch):
         assert json.loads(await replies.get())["code"] == "invalid_track_binding"
 
     asyncio.run(asyncio.wait_for(exercise(run, client, tracks=sources), 10))
+
+
+def test_cancel_during_missing_track(monkeypatch):
+    monkeypatch.delenv("TRIO_LIVE_ICE_SERVERS", raising=False)
+    cancel = json.dumps({"type": "response.cancel", "response_id": "r1", "writer_id": "w1"})
+    commit = json.dumps({"type": "input.commit", "commit_id": "c1"})
+    rotate = json.dumps({"type": "window.rotate", "window": 2})
+    received = []
+
+    async def run(receive, send):
+        await send({"type": "session.ready", "window": 1})
+        received.append(await receive())
+        await send({"type": "response.done", "outcome": "cancelled"})
+        received.extend([await receive(), await receive()])
+        await send({"type": "window.ready", "window": 2})
+
+    async def client(control, media, replies, closed):
+        assert json.loads(await replies.get())["type"] == "session.ready"
+        for media_id in ("a", "b"):
+            control.send(
+                json.dumps(dict(type="track.bind", kind="video", media_id=media_id, window=1, rtp_timestamp=17))
+            )
+        control.send(commit)
+        control.send(cancel)
+        control.send(rotate)
+        assert json.loads(await replies.get()) == {"type": "response.done", "outcome": "cancelled"}
+        for media_id in ("a", "b"):
+            event = json.loads(await replies.get())
+            assert event["type"] == "media.missing" and event["media_ids"] == [media_id]
+        assert json.loads(await replies.get()) == {"type": "window.ready", "window": 2}
+
+    asyncio.run(asyncio.wait_for(exercise(run, client, tracks=[rtc.VideoStreamTrack()]), 10))
+    assert received == [cancel, commit, rotate]
