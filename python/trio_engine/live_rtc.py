@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+from collections import deque
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -20,6 +21,18 @@ MAX_EVENT = 8 * 1024 * 1024
 CONNECT_TIMEOUT = 30
 DRAIN_TIMEOUT = 10
 MAX_PEERS = 16
+MAX_PACKETS = 1024
+
+
+def _track_control(packet):
+    if isinstance(packet, str) and len(packet) <= 4096:
+        try:
+            msg = json.loads(packet)
+        except (ValueError, RecursionError):
+            return {}
+        if isinstance(msg, dict):
+            return msg
+    return {}
 
 
 class _Control:
@@ -61,7 +74,10 @@ class _Peer:
         self.opened = asyncio.Event()
         self.writable = asyncio.Event()
         self.send_lock = asyncio.Lock()
-        self.queue = asyncio.Queue(maxsize=1024)
+        # One internal completion marker can accompany the bounded input packets.
+        self.queue = asyncio.Queue(maxsize=MAX_PACKETS + 1)
+        self.held = deque()
+        self.binding = None
         self.queued_bytes = 0
         self.closed = False
         self.stopped = asyncio.Event()
@@ -76,6 +92,8 @@ class _Peer:
         if self.closed:
             return
         self.closed = True
+        if self.binding:
+            self.binding.cancel()
         self.stopped.set()
         self.opened.set()
         self.writable.set()
@@ -114,7 +132,7 @@ class _Peer:
                 self.disconnect()
                 return
             self.queued_bytes += len(packet.encode()) if isinstance(packet, str) else len(packet)
-            if self.queue.full() or self.queued_bytes > 2 * MAX_EVENT:
+            if self.queue.qsize() + len(self.held) >= MAX_PACKETS or self.queued_bytes > 2 * MAX_EVENT:
                 self.disconnect()
                 return
             self.queue.put_nowait(packet)
@@ -123,22 +141,29 @@ class _Peer:
             self.opened.set()
 
     async def receive(self):
-        while self.tracks and not self.closed:
-            block = next(self.tracks.blocks, None)
-            if block is not None:
-                return block
-            packet = await self._read()
-            if not await self.tracks.bind(packet, self.send):
-                return packet
-        return await self._read()
-
-    async def _read(self):
-        if self.closed:
-            return None
-        packet = await self.queue.get()
-        if packet is not None:
+        while not self.closed:
+            if self.tracks and not self.binding:
+                block = next(self.tracks.blocks, None)
+                if block is not None:
+                    return block
+            packet = self.held.popleft() if self.held and not self.binding else await self.queue.get()
+            if packet is None or self.closed:
+                return None
+            if packet is self.binding:
+                self.binding.result()
+                self.binding = None
+                continue
+            msg = _track_control(packet) if self.tracks and self.tracks.window is not None else {}
+            if self.binding and msg.get("type") != "response.cancel":
+                # Keep every dependent packet in order and charged against both limits.
+                self.held.append(packet)
+                continue
             self.queued_bytes -= len(packet.encode()) if isinstance(packet, str) else len(packet)
-        return packet
+            if msg.get("type") != "track.bind":
+                return packet
+            self.binding = asyncio.create_task(self.tracks.bind(msg, self.send))
+            self.binding.add_done_callback(self.queue.put_nowait)
+        return None
 
     async def send(self, event):
         if self.tracks and event.get("type") in ("session.ready", "window.ready"):
@@ -173,6 +198,8 @@ class _Peer:
             pass
         finally:
             self.disconnect()
+            if self.binding:
+                await asyncio.gather(self.binding, return_exceptions=True)
             if self.tracks:
                 await self.tracks.close()
             await self.pc.close()
