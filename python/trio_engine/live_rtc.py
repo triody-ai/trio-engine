@@ -263,7 +263,12 @@ def rtc_routes(hub):
                     for transceiver in pc.getTransceivers():
                         transceiver.direction = "recvonly"
                         peer.tracks.attach(transceiver.receiver)
-                await pc.setLocalDescription(await pc.createAnswer())
+                answer = await pc.createAnswer()
+                # Let the offerer initiate once it has installed our answer.
+                roles = {line for line in pc.remoteDescription.sdp.splitlines() if line.startswith("a=setup:")}
+                if roles == {"a=setup:actpass"}:
+                    answer.sdp = answer.sdp.replace("\r\na=setup:active\r\n", "\r\na=setup:passive\r\n")
+                await pc.setLocalDescription(answer)
             except (ValueError, AttributeError, AssertionError, IndexError, KeyError, TypeError):
                 return JSONResponse({"error": "invalid Live SDP"}, 400)
             if peer.closed:

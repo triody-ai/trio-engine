@@ -15,7 +15,7 @@ from trio_engine.live_rtc import rtc_routes, shutdown
 rtc = pytest.importorskip("aiortc")
 
 
-async def exercise(run, client_task, *, ordered=True, tracks=()):
+async def exercise(run, client_task, *, ordered=True, tracks=(), setup="actpass"):
     hub = SimpleNamespace(run=run)
     app = Starlette(routes=rtc_routes(hub), middleware=[Middleware(_Keyed, key="local")])
     pc = rtc.RTCPeerConnection(rtc.RTCConfiguration(iceServers=[]))
@@ -31,7 +31,9 @@ async def exercise(run, client_task, *, ordered=True, tracks=()):
         channel.on("open", lambda: all(c.readyState == "open" for c in channels) and opened.set())
 
     try:
-        await pc.setLocalDescription(await pc.createOffer())
+        offer = await pc.createOffer()
+        offer.sdp = offer.sdp.replace("a=setup:actpass", f"a=setup:{setup}")
+        await pc.setLocalDescription(offer)
         desc = pc.localDescription
         body = {"type": desc.type, "sdp": desc.sdp}
         if tracks:
@@ -46,6 +48,9 @@ async def exercise(run, client_task, *, ordered=True, tracks=()):
             assert answer.status_code == 200
             negotiated = answer.json()
             assert negotiated.pop("tracks", []) == body.get("tracks", [])
+            roles = [line for line in negotiated["sdp"].splitlines() if line.startswith("a=setup:")]
+            expected = "active" if setup == "passive" else "passive"
+            assert roles == [f"a=setup:{expected}"] * (1 + len(tracks))
             await pc.setRemoteDescription(rtc.RTCSessionDescription(**negotiated))
         if ordered:
             await opened.wait()
@@ -55,7 +60,8 @@ async def exercise(run, client_task, *, ordered=True, tracks=()):
         await shutdown(hub)
 
 
-def test_live_data_channels(monkeypatch):
+@pytest.mark.parametrize("setup", ["actpass", "active", "passive"])
+def test_live_data_channels(monkeypatch, setup):
     monkeypatch.delenv("TRIO_LIVE_ICE_SERVERS", raising=False)
     obj = {"type": "window.rotate", "instructions": "你好!" * 60000}
     encoded = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
@@ -86,7 +92,7 @@ def test_live_data_channels(monkeypatch):
         assert bytes(result) == encoded
         assert json.loads(await replies.get()) == {"type": "session.closed"}
 
-    asyncio.run(asyncio.wait_for(exercise(run, client), 15))
+    asyncio.run(asyncio.wait_for(exercise(run, client, setup=setup), 15))
 
 
 def test_idle_peer_closes_when_hub_returns(monkeypatch):
