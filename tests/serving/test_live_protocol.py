@@ -8,6 +8,7 @@ import threading
 import time
 import wave
 import zlib
+from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
@@ -333,6 +334,104 @@ def test_live_jpeg_delta_control_first_and_repair(client):
             ws.send_json(msg)
             assert read(ws, "input.applied") == applied
         assert len(client.worker.calls) == 3
+
+
+def test_live_jpeg_delta_server_opt_in(client):
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        assert "jpeg_deflate_v1" not in start(ws, dict(OPEN, optional=["jpeg_deflate_v1"]))["capabilities"]
+        ws.send_bytes(jpeg_upload(jpeg("blue"), "a", base=jpeg("red")))
+        assert read(ws, "error")["code"] == "invalid_media_encoding"
+        ws.send_bytes(jpeg_upload(jpeg("blue"), "a"))
+        read(ws, "media.ready")
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("boundary", ["resume", "rotate", "scope", "unapplied", "multiple"])
+def test_live_jpeg_delta_needs_a_confirmed_local_base(client, boundary):
+    a, b = jpeg("red"), jpeg("blue")
+    first = dict(type="image", media_id="a")
+    with ExitStack() as stack:
+        ws = stack.enter_context(client.websocket_connect(URL, headers=AUTH))
+        ready = start(ws, dict(OPEN, optional=["jpeg_deflate_v1"]))
+        ws.send_bytes(jpeg_upload(a, "a"))
+        read(ws, "media.ready")
+        window, n, revision = 1, 1, "r0"
+        if boundary != "unapplied":
+            _, applied = prefill(ws, 1, first, revision)
+            revision = applied["revision"]
+            n += 1
+        if boundary == "resume":
+            ws = stack.enter_context(client.websocket_connect(URL, headers=AUTH))
+            start(ws, resume(ready, applied["event_id"]))
+        if boundary == "rotate":
+            window, n = 2, 1
+            ws.send_json(
+                dict(
+                    type="window.rotate",
+                    commit_id="rotate",
+                    window=2,
+                    base_revision=revision,
+                    through_seq=0,
+                    items=[],
+                    media_ids=["a"],
+                )
+            )
+            revision = read(ws, "window.ready")["revision"]
+        if boundary in ("resume", "rotate", "multiple"):
+            # Referencing an old object cannot promote it into a new writer's dictionary.
+            parts = [first, first] if boundary == "multiple" else [first]
+            ws.send_json(
+                commit(
+                    n,
+                    window=window,
+                    commit_id="again",
+                    policy="none",
+                    base_revision=revision,
+                    items=[dict(item(n), parts=parts)],
+                )
+            )
+            read(ws, "input.accepted")
+            read(ws, "input.committed")
+            revision = read(ws, "input.applied")["revision"]
+            n += 1
+        scope = "other" if boundary == "scope" else "view"
+        ws.send_bytes(jpeg_upload(b, "b", base=a, window=window, scope=scope))
+        second = dict(item(n), parts=[dict(type="image", media_id="b")])
+        ws.send_json(commit(n, window=window, items=[second], base_revision=revision))
+        read(ws, "input.accepted")
+        assert read(ws, "media.missing")["media_ids"] == ["b"]
+
+
+def test_jpeg_delta_size_identity_and_quota(monkeypatch):
+    from trio_engine import live_media
+
+    a, b = jpeg("red"), jpeg("blue") + b"\0" * 130000
+    media = live_media.Media()
+    media.bind_writer(True)
+    assert media.put(*live_media.parse(jpeg_upload(a, "a"))) == "a"
+    media.applied([dict(item(1), parts=[dict(type="image", media_id="a")])])
+    head, body = live_media.parse(jpeg_upload(b, "b", base=a))
+    for fields, suffix in [
+        ({"total_bytes": len(b) - 1}, b""),
+        ({"sha256": "0" * 64}, b""),
+        ({}, b"extra"),
+        ({"base_sha256": "0" * 64}, b""),
+    ]:
+        assert media.put(dict(head, **fields), body + suffix) is None
+        assert media.reserved == len(a) and set(media.uploads) == set(media.identities) == {"a"}
+    with pytest.raises(live_media.Fault, match="invalid_media_encoding"):
+        media.put(dict(head, total_bytes=262145), body)
+    monkeypatch.setattr(live_media, "MAX_MEDIA", len(a) + len(b) - 1)
+    with pytest.raises(live_media.Fault, match="media_capacity"):
+        media.put(head, body)
+    assert media.reserved == len(a)
+    monkeypatch.setattr(live_media, "MAX_MEDIA", len(a) + len(b))
+    for _ in range(2):
+        assert media.put(head, body) == "b"
+        assert media.data["b"] == b and media.reserved == len(a) + len(b)
+    with pytest.raises(live_media.Fault, match="media_conflict"):
+        media.put(dict(head, sha256="0" * 64), body)
+    assert media.data["b"] == b
 
 
 @pytest.mark.parametrize(
