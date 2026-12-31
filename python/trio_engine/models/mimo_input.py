@@ -80,7 +80,7 @@ def picture(ref):
     return picture_bytes(decode(encoded, MAX_IMAGE_BYTES), ref.get("max_patches", 8192))
 
 
-def picture_bytes(data, cap=8192):
+def picture_bytes(data, cap=8192, *, remaining_pixels=None):
     if not 0 < len(data) <= MAX_IMAGE_BYTES:
         raise ValueError("empty or oversized image")
     if type(cap) is not int or not 8 <= cap <= 8192:
@@ -92,6 +92,9 @@ def picture_bytes(data, cap=8192):
         # Match the official 16x16 patches and 2x2 spatial merge. Bound
         # previews before upload to the processor, never shrink the HD crop.
         a, b = image_grid(w, h, cap)
+        retained = a * b * 32 * 32 if cap < 8192 else w * h
+        if remaining_pixels is not None and retained > remaining_pixels:
+            raise ValueError("live context exhausted: decoded image budget")
         img = source.convert("RGB")
         if img.size != (a * 32, b * 32) and cap < 8192:
             img = img.resize((a * 32, b * 32), Image.Resampling.BICUBIC)

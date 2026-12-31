@@ -6,6 +6,10 @@ import json
 
 from .models.mimo_input import ANSWER, AUDIO, END, IMAGE, Prompt, picture_bytes, recording_bytes
 
+# One 32x32 cell per context position at 512K. Bound retained PIL
+# storage independently of the compressed upload and token budgets.
+MAX_LIVE_PIXELS = 524288 * 32 * 32
+
 
 def _text(value):
     if not isinstance(value, str) or any(
@@ -46,6 +50,9 @@ class LivePrompt:
                 pending.clear()
 
         objects = self.objects.copy()
+        pixels = MAX_LIVE_PIXELS - sum(
+            obj.value.width * obj.value.height for _, obj in objects.values() if obj.kind == "image"
+        )
         role = None
         for item in items:
             source = item["role"]
@@ -70,16 +77,20 @@ class LivePrompt:
                 elif kind in ("image", "audio"):
                     flush()
                     key = part["media_id"]
-                    if key not in objects:
+                    if key in objects:
+                        cap, obj = objects[key]
+                        requested = part.get("max_patches", cap)
+                        if kind != obj.kind or type(requested) is not int or requested != cap:
+                            raise ValueError("conflicting media reference")
+                    else:
                         data = media[key]
-                        objects[key] = (
-                            picture_bytes(data, part.get("max_patches", 8192))
-                            if kind == "image"
-                            else recording_bytes(data)
-                        )
-                    obj = objects[key]
-                    if kind != obj.kind:
-                        raise ValueError("conflicting media kind")
+                        cap = part.get("max_patches", 8192) if kind == "image" else 8192
+                        if kind == "image":
+                            obj = picture_bytes(data, cap, remaining_pixels=pixels)
+                            pixels -= obj.value.width * obj.value.height
+                        else:
+                            obj = recording_bytes(data)
+                        objects[key] = cap, obj
                     chunks.append(IMAGE if kind == "image" else AUDIO)
                     attachments.append(obj)
                 else:

@@ -393,3 +393,30 @@ def test_live_prompt_rejects_split_role_marker_and_retains_cancelled_text():
     assert prefix.prompt.text.endswith(pad + END)
     assert 1 not in prefix.prompt.token_ids
     assert prefix.prompt.token_ids[-1] == 2
+
+
+def test_live_prompt_bounds_decoded_media_before_materialization(monkeypatch):
+    import io
+
+    from PIL import Image
+
+    from trio_engine import mimo_live_input
+
+    img = io.BytesIO()
+    Image.new("RGB", (256, 128)).save(img, "PNG")
+    tokenizer = Tokenizer(WordLevel({"x": 0}, unk_token="x"))
+    state = mimo_live_input.LivePrompt(tokenizer, "")
+    monkeypatch.setattr(mimo_live_input, "MAX_LIVE_PIXELS", 8 * 32 * 32)
+
+    def image(key, **kwargs):
+        return [{"role": "user", "parts": [{"type": "image", "media_id": key, **kwargs}]}]
+
+    media = {"a": img.getvalue(), "b": img.getvalue()}
+    first = state.append(image("a", max_patches=8), media, generate=False)
+    assert first.prompt.items[0].value.size == (128, 64)
+    monkeypatch.setattr(Image.Image, "convert", lambda *args: pytest.fail("unexpected decode"))
+    first.append(image("a"), media, generate=False)
+    with pytest.raises(ValueError, match="conflicting media"):
+        first.append(image("a", max_patches=16), media, generate=False)
+    with pytest.raises(ValueError, match="decoded image budget"):
+        first.append(image("b"), media, generate=False)
