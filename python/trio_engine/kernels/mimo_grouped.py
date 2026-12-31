@@ -340,6 +340,8 @@ def warm_direct(device, weights, *, paired):
     ids = torch.arange(8, device=device).expand(len(x), -1)
     mix = torch.full(ids.shape, 0.125, dtype=torch.float32, device=device)
     direct(x, ids, mix, weights, paired=paired)
+    # Short tails use separate packed-scale kernels even after a paired frame.
+    direct(x[:64], ids[:64], mix[:64], weights)
 
 
 def _direct_wide(x, ids, mix, weights, *, paired):
