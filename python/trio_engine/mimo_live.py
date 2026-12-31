@@ -377,12 +377,17 @@ class NativeExecutor:
         retain = False
         self.active.add(request_id)
         self.stats[request_id] = metric = turn.stats
-        metric.update(generated_tokens=0, finish_reason=None)
+        metric.update(generated_tokens=0, generated_token_ids=[], finish_reason=None)
         try:
             await loop.run_in_executor(
                 self.pool, self._open, turn, prompt, media, uuids, 0 if prefill_only else limit, owner
             )
+            metric["fresh_positions"] = metric["prompt_tokens"] - metric["cached_tokens"]
             if prefill_only:
+                now = perf_counter()
+                metric["engine_prefill_ms"] = (now - turn.first_step) * 1000
+                metric["engine_elapsed_ms"] = (now - start) * 1000
+                metric["decode_ms"] = 0.0
                 retain = owner is not None
                 return
             while True:
@@ -402,6 +407,7 @@ class NativeExecutor:
                 metric["generated_tokens"] += 1
                 stopped = token in self.eos
                 self.tokens.append(token)
+                metric["generated_token_ids"].append(token)
                 if stopped or metric["generated_tokens"] == limit:
                     metric["finish_reason"] = "stop" if stopped else "length"
                     metric["engine_elapsed_ms"] = elapsed
