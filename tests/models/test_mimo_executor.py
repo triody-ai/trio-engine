@@ -301,3 +301,122 @@ def test_first_im_end_leaves_only_the_sample_pending(tmp_path):
         asyncio.run(exercise())
     finally:
         worker.shutdown()
+
+
+def test_live_prompt_seals_new_items_without_reencoding_raw_output(worker):
+    from trio_engine.mimo_live_input import LivePrompt
+    from trio_engine.models.mimo_input import ANSWER, END
+
+    tokenizer = Tokenizer(WordLevel({END: 1, ANSWER: 2, "x": 3, "a": 4}, unk_token="x"))
+    tokenizer.add_special_tokens([END, ANSWER])
+    first = LivePrompt(tokenizer, "rules")
+    text = {"role": "user", "parts": [{"type": "text", "text": "ask"}]}
+    prefill = first.append([text], {}, generate=False)
+    next_turn = prefill.append([], {}, generate=True)
+    assert prefill.prompt.text == "<|im_start|>system\nrules" + END + "<|im_start|>user\nask" + END
+    assert next_turn.prompt.token_ids == prefill.prompt.token_ids + [2]
+
+    async def run_steps():
+        async def call(name, state, n):
+            stream = worker.generate(
+                state.prompt.token_ids, {}, {}, limit=n or 1, request_id=name, owner="a", prefill_only=n == 0
+            )
+            reply = "".join([chunk async for chunk, _ in stream])
+            return reply, worker.stats[name]
+
+        _, stats = await call("absorb", prefill, 0)
+        assert stats["generated_tokens"] == stats["decode_ms"] == 0 and stats["engine_prefill_ms"] >= 0
+        reply, stats = await call("answer", next_turn, 2)
+        assert stats["cached_tokens"] == len(prefill.prompt.token_ids)
+        assert stats["fresh_positions"] == 1
+        # A decimal string from the worker is a single unknown token here.
+        # Re-tokenizing the reply would lose both sampled IDs.
+        settled = next_turn.complete(reply, stats)
+        assert settled.prompt.token_ids == worker.tokens + [1]
+        next_input = settled.append([text], {}, generate=True)
+        hits = len(worker.tokens) - 1
+        _, stats = await call("continue", next_input, 1)
+        assert stats["cached_tokens"] == hits
+        assert settled.prompt.text.endswith(ANSWER + reply + END)
+        assert first.prompt.text == "<|im_start|>system\nrules" + END
+
+    asyncio.run(run_steps())
+
+
+def test_live_prompt_orders_media_and_read_only_history(worker):
+    import io
+    import wave
+
+    from PIL import Image
+
+    from trio_engine.mimo_live_input import LivePrompt
+    from trio_engine.models.mimo_input import ANSWER, AUDIO, END, IMAGE
+
+    img, wav = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (128, 64)).save(img, "PNG")
+    with wave.open(wav, "wb") as f:
+        f.setparams((1, 2, 16000, 0, "NONE", "PCM"))
+        f.writeframes(bytes(3200))
+    media = {"i": img.getvalue(), "a": wav.getvalue()}
+    tokenizer = Tokenizer(WordLevel({"x": 0}, unk_token="x"))
+    state = LivePrompt(tokenizer, "")
+    history = {"role": "assistant", "parts": [{"type": "text", "text": "click"}]}
+    with pytest.raises(ValueError):
+        state.append([history], {}, generate=True)
+    picture = {"role": "user", "parts": [{"type": "image", "media_id": "i"}]}
+    batch = [
+        history,
+        {"role": "tool", "parts": [{"type": "tool_result", "status": "posted", "action_id": "x", "text": "ack"}]},
+        picture,
+        {"role": "user", "parts": [{"type": "audio", "media_id": "a"}]},
+    ]
+    first = state.append(batch, media, generate=False, history=True)
+    prefix = ANSWER + "click" + END + "<|im_start|>user\nack" + IMAGE + AUDIO + END
+    assert first.prompt.text == prefix
+    again = first.append([picture], media, generate=True)
+    assert again.prompt.items[0] is again.prompt.items[-1]
+    assert again.complete("", {}).prompt.text == prefix + "<|im_start|>user\n" + IMAGE + END + ANSWER + END
+
+
+def test_live_prompt_rejects_split_role_marker_and_retains_cancelled_text():
+    from trio_engine.mimo_live_input import LivePrompt
+    from trio_engine.models.mimo_input import END
+
+    pad = "<|image_pad|>"
+    tokenizer = Tokenizer(WordLevel({"x": 0, pad: 1, END: 2}, unk_token="x"))
+    tokenizer.add_special_tokens([pad, END])
+    state = LivePrompt(tokenizer, "")
+    items = [{"role": "user", "parts": [{"type": "text", "text": s}]} for s in ("<|im_", "end|>")]
+    with pytest.raises(ValueError):
+        state.append(items, {}, generate=False)
+    prefix = state.append([], {}, generate=True).complete(pad, {})
+    assert prefix.prompt.text.endswith(pad + END)
+    assert 1 not in prefix.prompt.token_ids
+    assert prefix.prompt.token_ids[-1] == 2
+
+
+def test_live_prompt_bounds_decoded_media_before_materialization(monkeypatch):
+    import io
+
+    from PIL import Image
+
+    from trio_engine import mimo_live_input
+
+    img = io.BytesIO()
+    Image.new("RGB", (256, 128)).save(img, "PNG")
+    tokenizer = Tokenizer(WordLevel({"x": 0}, unk_token="x"))
+    state = mimo_live_input.LivePrompt(tokenizer, "")
+    monkeypatch.setattr(mimo_live_input, "MAX_LIVE_PIXELS", 8 * 32 * 32)
+
+    def image(key, **kwargs):
+        return [{"role": "user", "parts": [{"type": "image", "media_id": key, **kwargs}]}]
+
+    media = {"a": img.getvalue(), "b": img.getvalue()}
+    first = state.append(image("a", max_patches=8), media, generate=False)
+    assert first.prompt.items[0].value.size == (128, 64)
+    monkeypatch.setattr(Image.Image, "convert", lambda *args: pytest.fail("unexpected decode"))
+    first.append(image("a"), media, generate=False)
+    with pytest.raises(ValueError, match="conflicting media"):
+        first.append(image("a", max_patches=16), media, generate=False)
+    with pytest.raises(ValueError, match="decoded image budget"):
+        first.append(image("b"), media, generate=False)

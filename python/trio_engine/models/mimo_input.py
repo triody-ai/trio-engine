@@ -77,8 +77,12 @@ def picture(ref):
     mime, _, encoded = ref["url"].partition(",")
     if mime not in ("data:image/jpeg;base64", "data:image/png;base64"):
         raise ValueError("only inline JPEG or PNG images are supported")
-    data = decode(encoded, MAX_IMAGE_BYTES)
-    cap = ref.get("max_patches", 8192)
+    return picture_bytes(decode(encoded, MAX_IMAGE_BYTES), ref.get("max_patches", 8192))
+
+
+def picture_bytes(data, cap=8192, *, remaining_pixels=None):
+    if not 0 < len(data) <= MAX_IMAGE_BYTES:
+        raise ValueError("empty or oversized image")
     if type(cap) is not int or not 8 <= cap <= 8192:
         raise ValueError("invalid image patch budget")
     with Image.open(io.BytesIO(data), formats=("JPEG", "PNG")) as source:
@@ -88,6 +92,9 @@ def picture(ref):
         # Match the official 16x16 patches and 2x2 spatial merge. Bound
         # previews before upload to the processor, never shrink the HD crop.
         a, b = image_grid(w, h, cap)
+        retained = a * b * 32 * 32 if cap < 8192 else w * h
+        if remaining_pixels is not None and retained > remaining_pixels:
+            raise ValueError("live context exhausted: decoded image budget")
         img = source.convert("RGB")
         if img.size != (a * 32, b * 32) and cap < 8192:
             img = img.resize((a * 32, b * 32), Image.Resampling.BICUBIC)
@@ -112,12 +119,18 @@ def sound(data, rate=RATE):
 def recording(ref):
     if not isinstance(ref, dict) or ref.get("format") != "wav":
         raise ValueError("expected input_audio in WAV format")
+    return recording_bytes(decode(ref.get("data"), 2 << 20))
+
+
+def recording_bytes(data):
+    if not 0 < len(data) <= 2 << 20:
+        raise ValueError("empty or oversized WAV")
     try:
-        with wave.open(io.BytesIO(decode(ref.get("data"), 2 << 20))) as wav:
+        with wave.open(io.BytesIO(data)) as wav:
             if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or wav.getnframes() > 720000:
                 raise ValueError("expected a mono PCM16 WAV")
             return sound(wav.readframes(wav.getnframes()), wav.getframerate())
-    except (EOFError, wave.Error) as exc:
+    except (EOFError, wave.Error, OSError) as exc:
         raise ValueError("invalid WAV") from exc
 
 
