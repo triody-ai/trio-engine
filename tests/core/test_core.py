@@ -4,13 +4,24 @@ from dataclasses import asdict
 from types import SimpleNamespace
 
 import pytest
-from trio_engine._core import PyScheduler
+from trio_engine._core import PyScheduler, _scan_token_ids
 
 from trio_engine.recipe import START
 from trio_engine.stepper import Manifest
 
 MB = 1 << 20
 KNOBS = START.knobs("any")  # the knobs a model starts from: these tests are of the core, not of a recipe
+
+
+def test_sparse_token_markers_require_plain_valid_ids():
+    class Token(int):
+        pass
+
+    assert _scan_token_ids([0, 3, 8, 9, 3], 10, [8, 3], 3) == [(1, 3), (2, 8), (4, 3)]
+    assert _scan_token_ids([0, 1], 10, [3], 0) == []
+    assert _scan_token_ids([3] * 10000, 10, [3], 2) is None
+    for token in [True, Token(2), 3.0, 10, -1, 2**128, -(2**128), None]:
+        assert _scan_token_ids([1, token], 10, [3], 2) is None
 
 
 def lm_scheduler(max_num_batched_tokens=64):

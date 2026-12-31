@@ -1,5 +1,7 @@
 # Benchmarks
 
+[Live desktop agents](live_agent/README.md) replay independent image and audio fragments on a seeded Poisson schedule, with natural or fixed decode lengths.
+
 `trio bench <pipeline>` is the ruler: how many sessions one machine keeps on
 time, where the first position's time went, and TTFT / TPOT / E2EL / RTF read
 from the same records.  The readings live with the code in `python/trio_engine/bench/`.  Against a server that is already
