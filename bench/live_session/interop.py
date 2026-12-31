@@ -6,6 +6,7 @@ import json
 import os
 
 from bench.live_session import word_peer
+from websockets.exceptions import ConnectionClosedOK
 from websockets.sync.client import connect
 
 
@@ -17,14 +18,14 @@ def check(ok, message):
 class TextSession:
     """Minimal synchronous SDK. IDs and revisions are opaque, output positions are model-specific."""
 
-    def __init__(self, socket, model):
+    def __init__(self, socket, model, *, required=("text", "window"), **options):
         self.socket = socket
         self.cursor = 0
         self.events = []
-        self.send(type="session.open", version="0.1", model=model, required=["text", "window"], max_tokens=1)
+        self.send(type="session.open", version="0.1", model=model, required=required, max_tokens=1, **options)
         ready = self.read("session.ready")
         check(ready["version"] == "0.1" and ready["model"] == model, "wrong model or version")
-        check({"text", "window"} <= set(ready["capabilities"]), "missing capabilities")
+        check(set(required) <= set(ready["capabilities"]), "missing capabilities")
         self.session = ready["session_id"]
         self.executor = ready.get("executor")
         self.revision = ready["revision"]
@@ -63,6 +64,10 @@ class TextSession:
         if policy != "none":
             request["trigger"] = "now"
         self.send(**request)
+        return self.result(request, policy)
+
+    def result(self, request, policy):
+        key, seq = request["commit_id"], request["through_seq"]
         check(self.read("input.accepted", key)["accepted_seq"] == seq, "receipt")
         committed = self.read("input.committed", key)
         check(committed["committed_seq"] == seq and committed["revision"] != self.revision, "commit")
@@ -74,7 +79,8 @@ class TextSession:
         applied = self.read("input.applied", key)
         check(applied["applied_seq"] == seq and applied["revision"] == self.revision, "application")
         if policy == "none":
-            return
+            check(applied["usage"]["generated_tokens"] == 0, "unexpected generation")
+            return applied
         delta = self.read("output.delta", key)
         terminal = self.read("response.done", key)
         check(all(e["response_id"] == started["response_id"] for e in [applied, delta, terminal]), "response identity")
@@ -90,13 +96,21 @@ class TextSession:
         self.revision = terminal["revision"]
         return request, terminal, delta["delta"]
 
+    def reject(self, message, code):
+        self.send(**message)
+        error = self.read("error")
+        key = message.get("commit_id")
+        check(error["commit_id"] == key and error["code"] == code, f"expected {code}, received {error['code']}")
+        check(error["scope"] == ("commit" if key else "session"), "wrong error scope")
+        check(error["retryable"] == (code == "missing_seq"), "invalid retry")
+        check(error["committed_seq"] == self.seq and error["revision"] == self.revision, "wrong boundary")
+        return error
+
     def retry(self, request, terminal):
         self.send(**request)
         check(self.read("response.done") == terminal, "retry created a second terminal")
         changed = dict(request["items"][0], parts=[dict(type="text", text="south")])
-        self.send(**dict(request, items=[changed]))
-        error = self.read("error")
-        check(error["commit_id"] == request["commit_id"] and error["code"] == "commit_conflict", "body conflict")
+        self.reject(dict(request, items=[changed]), "commit_conflict")
 
     def rotate(self, key):
         self.send(
@@ -126,21 +140,13 @@ def check_recovery(session):
         policy="none",
     )
 
-    def reject(message, code):
-        session.send(**message)
-        error = session.read("error")
-        check(error["commit_id"] == message["commit_id"] and error["code"] == code, f"expected {code}")
-        check(error["scope"] == "commit" and error["retryable"] == (code == "missing_seq"), "invalid retry")
-        check(error["committed_seq"] == session.seq and error["revision"] == session.revision, "wrong boundary")
-        return error
-
-    reject(dict(request, commit_id="old", window=session.window - 1), "stale_window")
-    reject(dict(request, commit_id="rev", base_revision="obsolete"), "revision_conflict")
+    session.reject(dict(request, commit_id="old", window=session.window - 1), "stale_window")
+    session.reject(dict(request, commit_id="rev", base_revision="obsolete"), "revision_conflict")
     item = dict(seq=n, role="user", parts=[dict(type="text", text="west")])
     session.send(type="input.append", window=session.window, items=[dict(item, seq=n + 1)])
     check(session.read("input.accepted")["accepted_seq"] == session.seq, "advanced across gap")
-    check(reject(request, "missing_seq")["expected_seq"] == n, "wrong gap")
-    reject(dict(request, items=[item]), "commit_conflict")
+    check(session.reject(request, "missing_seq")["expected_seq"] == n, "wrong gap")
+    session.reject(dict(request, items=[item]), "commit_conflict")
     session.send(type="input.append", window=session.window, items=[item])
     check(session.read("input.accepted")["accepted_seq"] == n + 1, "gap repair")
     session.send(**request)
@@ -152,11 +158,83 @@ def check_recovery(session):
     session.revision, session.seq = terminal["revision"], n + 1
 
 
-def probe(port, model, token=None):
+def connection(port, token):
     options = {"proxy": None} if "proxy" in inspect.signature(connect).parameters else {}
     if token:
         options["additional_headers"] = {"Authorization": "Bearer " + token}
-    with connect(f"ws://127.0.0.1:{port}/v1/live", **options) as socket:
+    return connect(f"ws://127.0.0.1:{port}/v1/live", **options)
+
+
+def check_close(socket):
+    try:
+        socket.recv(timeout=5)
+    except ConnectionClosedOK as closed:
+        check(closed.rcvd is not None and closed.rcvd.code == 1000, "unexpected close code")
+    else:
+        raise ValueError("extra packet before close")
+
+
+def probe_controls(port, model, token=None):
+    with connection(port, token) as socket:
+        hello = dict(type="session.open", version="0.1", model=model, required=["text"], max_tokens=1)
+        socket.send(json.dumps(dict(hello, policy="unsupported")))
+        error = json.loads(socket.recv(timeout=5))
+        check(error["type"] == "error" and error["code"] == "invalid_policy" and not error["retryable"], "open policy")
+        check_close(socket)
+
+    with connection(port, token) as socket:
+        session = TextSession(socket, model, required=["text"], policy="none")
+        item = dict(seq=1, role="user", parts=[dict(type="text", text="east west east")])
+        first = dict(type="input.commit", window=session.window, commit_id="a", through_seq=1, items=[item])
+        session.reject(dict(type="input.commit"), "invalid_id")
+        session.reject(dict(first, commit_id="unknown", after_commit_id="absent"), "dependency_failed")
+        first["base_revision"] = session.revision
+        session.reject(dict(first, type="input.unknown"), "unknown_event")
+        session.reject(dict(first, after_commit_id="absent"), "revision_conflict")
+        rejected = dict(item, parts=[dict(type="text", text="never stage this")])
+        session.reject(dict(first, policy="unsupported", items=[rejected]), "invalid_policy")
+        session.reject(dict(first, policy="auto", trigger="continuous"), "invalid_policy")
+        session.reject(dict(first, trigger="now"), "invalid_policy")
+        session.reject(dict(first, commit_id="role", items=[dict(item, role="assistant")]), "invalid_role")
+
+        second = dict(
+            type="input.commit",
+            window=session.window,
+            commit_id="b",
+            through_seq=2,
+            items=[dict(item, seq=2)],
+            policy="none",
+            after_commit_id="a",
+        )
+        session.send(**first)
+        session.send(**second)
+        session.result(first, "none")
+        applied = session.result(second, "none")
+        session.send(**second)
+        check(session.read("input.applied") == applied, "repeated application")
+        session.reject(dict(second, commit_id="stale"), "dependency_failed")
+        session.reject(dict(second, after_commit_id="absent"), "commit_conflict")
+
+        request, terminal, _ = session.submit("c", "east", "required")
+        cancel = dict(type="response.cancel", response_id=terminal["response_id"])
+        session.send(**cancel)
+        check(session.read("response.done") == terminal, "late cancellation changed terminal")
+        session.retry(request, terminal)
+        session.reject(dict(cancel, response_id="absent"), "unknown_response")
+        session.reject(dict(type="response.cancel"), "invalid_id")
+        session.reject(dict(second, commit_id="generated", after_commit_id="c"), "dependency_failed")
+        session.submit("d", "west", "none")
+        session.send(**cancel)
+        check(session.read("response.done") == terminal, "old cancellation changed terminal")
+        session.reject(dict(cancel, response_id="absent"), "unknown_response")
+        session.send(type="session.close")
+        session.read("session.closed")
+        check_close(socket)
+        return session.executor, session.events
+
+
+def probe(port, model, token=None):
+    with connection(port, token) as socket:
         session = TextSession(socket, model)
         session.submit("a", "north east north east", "none")
         request, terminal, before = session.submit("b", "north", "required")
@@ -177,8 +255,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with word_peer.loopback() as port:
         peer, expected, words = probe(port, word_peer.MODEL)
+        control_peer, controls = probe_controls(port, word_peer.MODEL)
+        check(control_peer == peer == "word-pairs", "wrong reference peer")
     check(words == ["east", "west"], "word model retained the wrong prefix")
     executor, actual, _ = probe(args.port, args.model, os.environ["TRIO_API_KEY"])
-    check(executor == "native", "expected native executor")
+    control_executor, actual_controls = probe_controls(args.port, args.model, os.environ["TRIO_API_KEY"])
+    check(control_executor == executor == "native", "expected native executor")
+    check(actual_controls == controls, "text controls diverged")
     check(actual == expected, "control traces diverged")
-    print(json.dumps(dict(executors=[peer, executor], trace=actual)))
+    print(json.dumps(dict(executors=[peer, executor], trace=actual, controls=actual_controls)))

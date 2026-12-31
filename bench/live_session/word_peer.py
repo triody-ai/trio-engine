@@ -10,6 +10,11 @@ from uuid import uuid4
 from websockets.sync.server import serve
 
 MODEL = "local/word-pairs"
+POLICIES = ("none", "auto", "required")
+
+
+def valid_id(value):
+    return isinstance(value, str) and 0 < len(value) <= 256
 
 
 def predict(words):
@@ -33,9 +38,8 @@ def handle(socket):
         if key or event_type == "input.accepted":
             cursor += 1
             event.update(commit_id=key, event_id=cursor)
-        packet = json.dumps(event)
-        socket.send(packet)
-        return packet
+        socket.send(json.dumps(event))
+        return event
 
     def reject(key, code, *, retryable=False, **fields):
         return emit(
@@ -59,6 +63,10 @@ def handle(socket):
     ):
         emit("error", code="unsupported_session", retryable=False)
         return
+    default_policy = hello.get("policy", "auto")
+    if default_policy not in POLICIES:
+        emit("error", code="invalid_policy", retryable=False)
+        return
     emit(
         "session.ready",
         model=MODEL,
@@ -77,12 +85,31 @@ def handle(socket):
         if message.get("writer_id", writer) != writer or message.get("session_id", session) != session:
             reject(message.get("commit_id"), "stale_writer")
             continue
-        if message["type"] == "session.close":
+        kind = message.get("type")
+        if kind == "session.close":
             emit("session.closed")
             return
-        append = message["type"] == "input.append"
-        rotate = message["type"] == "window.rotate"
-        key = None if append else message["commit_id"]
+        if kind == "response.cancel":
+            response = message.get("response_id")
+            if not valid_id(response):
+                reject(None, "invalid_id")
+                continue
+            for _, terminal in reversed(ledger.values()):
+                if terminal and terminal.get("response_id") == response:
+                    socket.send(json.dumps(terminal))
+                    break
+            else:
+                reject(None, "unknown_response")
+            continue
+        if kind not in ("input.append", "input.commit", "window.rotate"):
+            reject(message.get("commit_id"), "unknown_event")
+            continue
+        append = kind == "input.append"
+        rotate = kind == "window.rotate"
+        key = None if append else message.get("commit_id")
+        if not append and not valid_id(key):
+            reject(key, "invalid_id")
+            continue
         body = json.dumps({k: v for k, v in message.items() if k not in ("session_id", "writer_id")}, sort_keys=True)
         if key in ledger:
             request, terminal = ledger[key]
@@ -90,16 +117,42 @@ def handle(socket):
                 reject(key, "commit_conflict")
                 continue
             if terminal is not None:
-                socket.send(terminal)
+                socket.send(json.dumps(terminal))
                 continue
         if message.get("window", window) != window + int(rotate):
             reject(key, "stale_window")
             continue
-        if not append and message["base_revision"] != revision:
+        policy = message.get("policy", default_policy)
+        if kind == "input.commit" and (
+            policy not in POLICIES
+            or message.get("trigger", "now") != "now"
+            or (policy == "none" and "trigger" in message)
+        ):
+            reject(key, "invalid_policy")
+            continue
+        if not append and "after_commit_id" in message:
+            if "base_revision" in message:
+                reject(key, "revision_conflict")
+                continue
+            predecessor = message["after_commit_id"]
+            if not valid_id(predecessor):
+                ledger[key] = body, reject(key, "invalid_id")
+                continue
+            _, previous = ledger.get(predecessor, (None, None))
+            if not previous or previous["type"] != "input.applied" or previous["revision"] != revision:
+                ledger[key] = body, reject(key, "dependency_failed")
+                continue
+        elif not append and message.get("base_revision") != revision:
             ledger[key] = body, reject(key, "revision_conflict")
             continue
         incoming = message.get("items", [])
         selected = {item["seq"]: item for item in incoming}
+        roles = ("user", "developer", "tool", "assistant") if rotate else ("user", "developer", "tool")
+        if any(item.get("role") not in roles for item in incoming):
+            error = reject(key, "invalid_role")
+            if key:
+                ledger[key] = body, error
+            continue
         if len(selected) != len(incoming):
             error = reject(key, "duplicate_seq")
             if key:
@@ -114,9 +167,7 @@ def handle(socket):
             staged.clear()
             accepted = end
         else:
-            if not append and (
-                end < seq or (end == seq and message["policy"] == "none") or any(i > end for i in selected)
-            ):
+            if not append and (end < seq or (end == seq and policy == "none") or any(i > end for i in selected)):
                 ledger[key] = body, reject(key, "invalid_boundary")
                 continue
             if any(i <= seq or (i in staged and staged[i] != item) for i, item in selected.items()):
@@ -148,7 +199,7 @@ def handle(socket):
             history.extend(words)
             emit("input.committed", key, committed_seq=seq, revision=revision)
             usage = dict(prompt_tokens=len(history), generated_tokens=0)
-            if message["policy"] == "none":
+            if policy == "none":
                 terminal = emit("input.applied", key, usage=usage, **progress)
             else:
                 rid = uuid4().hex
