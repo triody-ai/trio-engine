@@ -6,6 +6,7 @@ import io
 import json
 import threading
 import time
+import wave
 from types import SimpleNamespace
 
 import pytest
@@ -257,19 +258,62 @@ def test_pending_capacity_deadlines_and_dependency_failure(client):
         assert len(client.worker.calls) == 1
 
 
-def packet(raw, offset=0, end=None, key="a", digest=None, window=1):
+def packet(raw, offset=0, end=None, key="a", digest=None, window=1, mime="image/png"):
     head = json.dumps(
         dict(
             type="media.put",
             offset=offset,
             total_bytes=len(raw),
-            mime_type="image/png",
+            mime_type=mime,
             window=window,
             media_id=key,
             sha256=digest or hashlib.sha256(raw).hexdigest(),
         )
     ).encode()
     return len(head).to_bytes(4, "big") + head + raw[offset:end]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"width": 1},
+        {"height": 1},
+        {"byte_length": 1},
+        {"width": 320.0},
+        {"sample_rate": 48000},
+        {"channels": 2},
+        {"channels": True},
+        {"sample_start": 10, "sample_end": 1},
+        {"sample_end": 331},
+        {"sample_start": -1, "sample_end": 159},
+        {"sample_start": None},
+    ],
+)
+def test_live_media_descriptors_match_source_and_cached_references(client, invalid):
+    picture, clip = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (320, 192), "blue").save(picture, format="JPEG")
+    with wave.open(clip, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(bytes(160 * 2))
+    # Force both resize and audio padding. Coordinates refer to the original bytes.
+    image = dict(type="image", media_id="a", width=320, height=192, max_patches=8, byte_length=len(picture.getvalue()))
+    audio = dict(type="audio", media_id="b", sample_rate=16000, channels=1, sample_start=10, sample_end=170)
+    bad = [dict(image, **invalid), audio] if invalid.keys() & image.keys() else [image, dict(audio, **invalid)]
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws)
+        ws.send_bytes(packet(picture.getvalue(), mime="image/jpeg"))
+        read(ws, "media.ready")
+        ws.send_bytes(packet(clip.getvalue(), key="b", mime="audio/wav"))
+        read(ws, "media.ready")
+        ws.send_json(commit(items=[dict(item(1), parts=[image, audio])], policy="none"))
+        read(ws, "input.accepted")
+        read(ws, "input.committed")
+        read(ws, "input.applied")
+        ws.send_json(commit(2, items=[dict(item(2), parts=bad)], policy="none", base_revision="r1"))
+        read(ws, "input.accepted")
+        error = read(ws, "error")
+        assert error["code"] == "invalid_input" and error["committed_seq"] == 1
+        assert len(client.worker.calls) == 1
 
 
 def test_media_gap_repair_conflicts_rotation_and_isolation(client):
