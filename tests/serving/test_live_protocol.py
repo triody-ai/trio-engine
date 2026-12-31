@@ -383,6 +383,40 @@ def prefill(ws, n, part, base):
     return msg, read(ws, "input.applied")
 
 
+@pytest.mark.parametrize("mode", ["silent", "reply"])
+def test_audio_lookback_after_deciding_on_prefilled_input(client, mode):
+    client.worker.mode = mode
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        ready = start(ws, dict(OPEN, required=["audio_lookback"]))
+        a = clip(ws, "a", 0, bytes(6400))
+        _, applied = prefill(ws, 1, a, "r0")
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        current = start(ws, resume(ready, applied["event_id"]))
+        ws.send_json(commit(1, commit_id="decide", items=[], base_revision=current["revision"]))
+        read(ws, "input.committed")
+        read(ws, "response.started")
+        cursor = read(ws, "input.applied")["event_id"]
+        if mode == "reply":
+            read(ws, "output.delta")
+            cursor = read(ws, "output.item_done")["event_id"]
+    # Resume without acknowledging the decision. Replay must not resample it.
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws, dict(resume(ready, cursor), commit_ids=["decide"]))
+        done = read(ws, "response.done")
+        assert done["outcome"] == ("silent" if mode == "silent" else "completed")
+        assert "audio_windows" not in done["usage"]
+        b = clip(ws, "b", 3200, bytes(6400), audio_lookback=[span(a)])
+        ws.send_json(commit(2, policy="none", items=[dict(item(2), parts=[b])], base_revision=done["revision"]))
+        read(ws, "input.accepted")
+        if mode == "reply":
+            assert read(ws, "error")["code"] == "invalid_input"
+            assert len(client.worker.calls) == 2
+        else:
+            read(ws, "input.committed")
+            assert read(ws, "input.applied")["usage"]["audio_windows"] == [{"from": 0, "fresh": 3200, "end": 6400}]
+            assert len(client.worker.calls) == 3
+
+
 def test_audio_lookback_after_silence_and_resume(client):
     # A 10 ms clip gets padded internally. Its borrowed samples must not include that padding.
     pcm = bytes(range(256)) * 150
