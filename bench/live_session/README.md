@@ -16,6 +16,11 @@ It locates blue pixels in the received image. It also replies to 你好 and
 nonzero WAV samples. This checks transport, framing and feedback only.
 Its character counts, first EOS and action rates are synthetic.
 
+The Python grid uses normalized coordinates. For Taco's desktop harness,
+start a separate fixture with `--pixels` to return coordinates in the
+latest image's pixel space. Use a controlled screen with one blue target.
+Do not attach this worker to an unrestricted desktop.
+
 For model measurements, point the client at a dedicated native server.
 The client checks the pinned MiMo revision, compact KV and executor.
 Use WebSockets 15 or later on hosts with an HTTP or SOCKS proxy.

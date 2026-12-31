@@ -14,7 +14,7 @@ from trio_engine.mimo import Live, application
 from trio_engine.models.mimo_input import AUDIO, IM_END_ID, IMAGE
 
 
-def decide(prompt, media):
+def decide(prompt, media, pixels):
     # A receipt without fresh pixels never authorizes clicking the last image again.
     turn = prompt.rsplit("<|im_start|>user\n", 1)[-1]
     if "你好" in turn or (AUDIO in turn and any(samples.any() for samples, _ in media["audio"][-turn.count(AUDIO) :])):
@@ -24,6 +24,8 @@ def decide(prompt, media):
         r, g, b = np.asarray(image, dtype=np.int16).transpose(2, 0, 1)
         y, x = np.nonzero((b > 160) & (b - r > 85) & (b - g > 45))
         if x.size > 100:
+            if pixels:
+                return f"move{round(x.mean())},{round(y.mean())}\nclick"
             u = round((x.mean() + 0.5) * 999 / image.width)
             v = round((y.mean() + 0.5) * 999 / image.height)
             return f"move{u},{v}\nclick"
@@ -34,8 +36,9 @@ class Scripted:
     backend = "scripted"
     owner = None
 
-    def __init__(self, responses=None, delay_ms=0):
+    def __init__(self, responses=None, delay_ms=0, pixels=False):
         self.stats = {}
+        self.pixels = pixels
         self.responses = iter(responses) if responses is not None else None
         self.delay_ms = delay_ms
 
@@ -46,7 +49,7 @@ class Scripted:
         if prefill_only:
             return
         raw = prompt if isinstance(prompt, str) else "".join(map(chr, prompt))
-        reply = decide(raw, media) if self.responses is None else next(self.responses)
+        reply = decide(raw, media, self.pixels) if self.responses is None else next(self.responses)
         count = min(limit, len(reply) + 1)
         stats = {"generated_tokens": count, "finish_reason": "stop" if count > len(reply) else "length"}
         if not reply:
@@ -60,9 +63,9 @@ class Scripted:
             yield "", 1
 
 
-def fixture(key, responses=None, delay_ms=0):
+def fixture(key, responses=None, delay_ms=0, pixels=False):
     tokenizer = SimpleNamespace(encode=lambda text, **kw: SimpleNamespace(ids=list(map(ord, text))))
-    return application(Live(Scripted(responses, delay_ms), tokenizer, 524288), api_key=key)
+    return application(Live(Scripted(responses, delay_ms, pixels), tokenizer, 524288), api_key=key)
 
 
 if __name__ == "__main__":
@@ -70,6 +73,9 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8127)
     parser.add_argument("--responses", type=Path, help="JSON array of DSL strings in generation order")
     parser.add_argument("--delay-ms", type=int, default=0, help="Pause before each DSL line to allow cancellation")
+    parser.add_argument("--pixels", action="store_true", help="Use image pixel coordinates for Taco desktop sessions")
     args = parser.parse_args()
     replies = json.loads(args.responses.read_text()) if args.responses else None
-    uvicorn.run(fixture(os.environ["TRIO_API_KEY"], replies, args.delay_ms), host="127.0.0.1", port=args.port)
+    uvicorn.run(
+        fixture(os.environ["TRIO_API_KEY"], replies, args.delay_ms, args.pixels), host="127.0.0.1", port=args.port
+    )

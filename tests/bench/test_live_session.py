@@ -166,3 +166,16 @@ def test_interrupted_pair_never_advances(grid, cancel):
         result, done = live.settle()
         assert done["outcome"] == ("cancelled" if cancel else "truncated")
         assert result.executable is None
+
+
+def test_desktop_scope_uses_current_image_pixels(grid):
+    from bench.live_session.fixture import fixture
+
+    with TestClient(fixture("test", pixels=True)) as client, connection(client) as socket:
+        live = grid.Session(socket)
+        live.open()
+        image, (x, y) = grid.screen(1)
+        result = live.step(dict(type="text", text="click"), image)
+        move = grid.ACTION.fullmatch(result.text)
+        u, v = map(int, move.groups())
+        assert (u // 64, v // 56) == (x, y)
