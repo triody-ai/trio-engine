@@ -420,3 +420,41 @@ def test_live_prompt_bounds_decoded_media_before_materialization(monkeypatch):
         first.append(image("a", max_patches=16), media, generate=False)
     with pytest.raises(ValueError, match="decoded image budget"):
         first.append(image("b"), media, generate=False)
+
+
+@pytest.mark.parametrize("device,capability", [("cpu", None), ("cuda", (9, 0)), ("cuda", (10, 3))])
+def test_speech_warmup_uses_only_the_native_worker_once(worker, monkeypatch, device, capability):
+    import threading
+    from types import SimpleNamespace
+
+    from trio_engine.models.mimo_media import Encoders
+
+    calls = []
+
+    class Audio(Encoders):
+        def __init__(self):
+            pass
+
+        def __call__(self, kind, value):
+            samples, rate = value
+            calls.append((kind, threading.get_ident(), len(samples) / rate))
+            assert not samples.any()
+
+    async def empty(*args, **kwargs):
+        yield None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "engine", SimpleNamespace(device=torch.device(device)))
+        patch.setattr(worker, "generate", empty)
+        patch.setattr(torch.cuda, "get_device_capability", lambda _: capability)
+        patch.setattr(torch.cuda, "synchronize", lambda _: None)
+        worker.model.encode = Audio()
+        asyncio.run(worker.warmup())
+        asyncio.run(worker.warmup())
+
+    if capability == (10, 3):
+        thread = worker.pool.submit(threading.get_ident).result()
+        assert calls == [("audio", thread, 3), ("audio", thread, 6)]
+    else:
+        assert not calls
+    assert not worker.model.identities and not worker.model.media and worker.sid is None

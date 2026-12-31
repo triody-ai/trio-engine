@@ -250,6 +250,8 @@ class NativeExecutor:
         import numpy as np
         from PIL import Image
 
+        from .models.mimo_media import Encoders
+
         size = (1024, 662) if self.context >= 1024 else (128, 64)
         source = "<|im_start|>user\n" + IMAGE + AUDIO + "Reply with []." + END + ANSWER
         media = {"image": [Image.new("RGB", size)], "audio": [(np.zeros(3200, dtype=np.float32), 16000)]}
@@ -258,6 +260,21 @@ class NativeExecutor:
         started = perf_counter()
         async for _ in self.generate(source, media, keys, limit=2, request_id="warmup"):
             pass
+        device = self.engine.device
+        if (
+            self.warmup_ms is None
+            and device.type == "cuda"
+            and isinstance(self.model.encode, Encoders)
+            and torch.cuda.get_device_capability(device) == (10, 3)
+        ):
+            # At 50 codec frames/s these exercise the next two 128-row
+            # ranges beyond the desktop cut. Plans are local to the worker.
+            def speech():
+                for seconds in (3, 6):
+                    self.model.encode("audio", (np.zeros(16000 * seconds, dtype=np.float32), 16000))
+                torch.cuda.synchronize(device)
+
+            await asyncio.get_running_loop().run_in_executor(self.pool, speech)
         self.warmup_ms = round((perf_counter() - started) * 1000, 3)
         log.info("MiMo native warm-up completed in %.1f ms", self.warmup_ms)
 
