@@ -211,3 +211,13 @@ def test_text_interop_retry_after_gap(grid, client):
     assert executor == "word-pairs"
     assert words == ["east", "west"]
     assert events[-4:] == session.events[-4:]
+
+
+def test_text_controls_over_websocket(grid):
+    from bench.live_session import interop, word_peer
+
+    with word_peer.loopback() as port:
+        executor, events = interop.probe_controls(port, word_peer.MODEL)
+    assert executor == "word-pairs"
+    assert [kind for kind, *_ in events].count("response.started") == 1
+    assert events[-1][0] == "input.applied"
