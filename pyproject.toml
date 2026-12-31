@@ -29,7 +29,7 @@ tts = ["snac>=1.2"]
 omni = ["transformers>=4.45"]
 # Parakeet audio encoder for Nemotron 3 Nano Omni.
 nemotron = ["transformers>=5.3"]
-mimo = ["transformers>=5.22,<6", "torchaudio", "tokenizers>=0.22", "websockets>=14"]
+mimo = ["transformers>=5.22,<6", "torchaudio", "tokenizers>=0.22", "websockets>=14", "aiortc>=1.9,<2"]
 # The VAE that turns a DiT's latents into a picture is diffusers'.
 dit = ["diffusers>=0.42.1"]
 # Mimi, the codec a full-duplex call is heard and spoken through, is kyutai's; aiortc is WebRTC, the wire a
