@@ -24,16 +24,30 @@ def handle(socket):
     revision = uuid4().hex
     history = []
     ledger = {}
+    staged = {}
+    accepted = 0
 
     def emit(event_type, key=None, **fields):
         nonlocal cursor
         event = dict(type=event_type, session_id=session, writer_id=writer, window=window, **fields)
-        if key:
+        if key or event_type == "input.accepted":
             cursor += 1
             event.update(commit_id=key, event_id=cursor)
         packet = json.dumps(event)
         socket.send(packet)
         return packet
+
+    def reject(key, code, *, retryable=False, **fields):
+        return emit(
+            "error",
+            commit_id=key,
+            code=code,
+            scope="commit" if key else "session",
+            committed_seq=seq,
+            revision=revision,
+            retryable=retryable,
+            **fields,
+        )
 
     hello = json.loads(socket.recv(timeout=5))
     if (
@@ -60,37 +74,78 @@ def handle(socket):
     )
     for packet in socket:
         message = json.loads(packet)
+        if message.get("writer_id", writer) != writer or message.get("session_id", session) != session:
+            reject(message.get("commit_id"), "stale_writer")
+            continue
         if message["type"] == "session.close":
             emit("session.closed")
             return
-        key = message["commit_id"]
+        append = message["type"] == "input.append"
+        rotate = message["type"] == "window.rotate"
+        key = None if append else message["commit_id"]
+        body = json.dumps({k: v for k, v in message.items() if k not in ("session_id", "writer_id")}, sort_keys=True)
         if key in ledger:
             request, terminal = ledger[key]
-            if message == request:
+            if body != request:
+                reject(key, "commit_conflict")
+                continue
+            if terminal is not None:
                 socket.send(terminal)
-            else:
-                emit("error", commit_id=key, code="commit_conflict", retryable=False)
+                continue
+        if message.get("window", window) != window + int(rotate):
+            reject(key, "stale_window")
             continue
-        rotate = message["type"] == "window.rotate"
-        if message["base_revision"] != revision or message["window"] != window + int(rotate):
-            emit("error", commit_id=key, code="revision_conflict", retryable=False)
+        if not append and message["base_revision"] != revision:
+            ledger[key] = body, reject(key, "revision_conflict")
             continue
-        items = message["items"]
-        end = message["through_seq"]
-        if [item["seq"] for item in items] != list(range(1 if rotate else seq + 1, end + 1)):
-            emit("error", commit_id=key, code="missing_seq", retryable=True)
+        incoming = message.get("items", [])
+        selected = {item["seq"]: item for item in incoming}
+        if len(selected) != len(incoming):
+            error = reject(key, "duplicate_seq")
+            if key:
+                ledger[key] = body, error
             continue
+        end = message.get("through_seq", 0)
+        if rotate:
+            if set(selected) != set(range(1, end + 1)):
+                ledger[key] = body, reject(key, "missing_seq")
+                continue
+            items = [selected[i] for i in range(1, end + 1)]
+            staged.clear()
+            accepted = end
+        else:
+            if not append and (
+                end < seq or (end == seq and message["policy"] == "none") or any(i > end for i in selected)
+            ):
+                ledger[key] = body, reject(key, "invalid_boundary")
+                continue
+            if any(i <= seq or (i in staged and staged[i] != item) for i, item in selected.items()):
+                error = reject(key, "sequence_conflict")
+                if key:
+                    ledger[key] = body, error
+                continue
+            if selected:
+                staged.update(selected)
+                while accepted + 1 in staged:
+                    accepted += 1
+                emit("input.accepted", key, accepted_seq=accepted)
+            if append:
+                continue
+            if end > accepted:
+                ledger[key] = body, None
+                reject(key, "missing_seq", retryable=True, expected_seq=accepted + 1)
+                continue
+            items = [staged.pop(i) for i in range(seq + 1, end + 1)]
         words = [word for item in items for part in item["parts"] for word in part["text"].split()]
         seq = end
         revision = uuid4().hex
-        progress = dict(accepted_seq=seq, committed_seq=seq, applied_seq=seq, revision=revision)
+        progress = dict(accepted_seq=accepted, committed_seq=seq, applied_seq=seq, revision=revision)
         if rotate:
             window += 1
             history = words
             terminal = emit("window.ready", key, **progress)
         else:
             history.extend(words)
-            emit("input.accepted", key, accepted_seq=seq)
             emit("input.committed", key, committed_seq=seq, revision=revision)
             usage = dict(prompt_tokens=len(history), generated_tokens=0)
             if message["policy"] == "none":
@@ -115,7 +170,7 @@ def handle(socket):
                     items=[],
                     usage=dict(usage, generated_tokens=1),
                 )
-        ledger[key] = message, terminal
+        ledger[key] = body, terminal
 
 
 @contextmanager

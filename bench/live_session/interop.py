@@ -121,7 +121,7 @@ def check_recovery(session):
         commit_id="gap",
         base_revision=session.revision,
         window=session.window,
-        through_seq=n,
+        through_seq=n + 1,
         items=[],
         policy="none",
     )
@@ -136,18 +136,20 @@ def check_recovery(session):
 
     reject(dict(request, commit_id="old", window=session.window - 1), "stale_window")
     reject(dict(request, commit_id="rev", base_revision="obsolete"), "revision_conflict")
-    check(reject(request, "missing_seq")["expected_seq"] == n, "wrong gap")
     item = dict(seq=n, role="user", parts=[dict(type="text", text="west")])
+    session.send(type="input.append", window=session.window, items=[dict(item, seq=n + 1)])
+    check(session.read("input.accepted")["accepted_seq"] == session.seq, "advanced across gap")
+    check(reject(request, "missing_seq")["expected_seq"] == n, "wrong gap")
     reject(dict(request, items=[item]), "commit_conflict")
     session.send(type="input.append", window=session.window, items=[item])
-    check(session.read("input.accepted")["accepted_seq"] == n, "gap repair")
+    check(session.read("input.accepted")["accepted_seq"] == n + 1, "gap repair")
     session.send(**request)
-    check(session.read("input.committed", "gap")["committed_seq"] == n, "wrong retry boundary")
+    check(session.read("input.committed", "gap")["committed_seq"] == n + 1, "wrong retry boundary")
     terminal = session.read("input.applied", "gap")
-    check(terminal["applied_seq"] == n and terminal["revision"] != session.revision, "missing application")
+    check(terminal["applied_seq"] == n + 1 and terminal["revision"] != session.revision, "missing application")
     session.send(**request)
     check(session.read("input.applied") == terminal, "duplicate application")
-    session.revision, session.seq = terminal["revision"], n
+    session.revision, session.seq = terminal["revision"], n + 1
 
 
 def probe(port, model, token=None):

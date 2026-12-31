@@ -210,4 +210,4 @@ def test_text_interop_retry_after_gap(grid, client):
         executor, events, words = interop.probe(port, word_peer.MODEL)
     assert executor == "word-pairs"
     assert words == ["east", "west"]
-    assert events[-3:] == session.events[-3:]
+    assert events[-4:] == session.events[-4:]
