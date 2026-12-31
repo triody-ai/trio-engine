@@ -60,11 +60,11 @@ class Worker:
 
 
 @pytest.fixture
-def client():
+def client(request):
     worker = Worker()
     tokenizer = SimpleNamespace(encode=lambda s, **kw: SimpleNamespace(ids=list(map(ord, s))))
     live = Live(worker, tokenizer, 4096, sessions=1)
-    with TestClient(application(live, api_key="local")) as http:
+    with TestClient(application(live, api_key="local", jpeg_deflate=getattr(request, "param", False))) as http:
         http.worker = worker
         yield http
     assert live.active == 0
@@ -305,6 +305,7 @@ def jpeg(color):
     return stream.getvalue()
 
 
+@pytest.mark.parametrize("client", [True], indirect=True)
 def test_live_jpeg_delta_control_first_and_repair(client):
     a, b, c = map(jpeg, ["red", "blue", "green"])
     with client.websocket_connect(URL, headers=AUTH) as ws:
@@ -314,7 +315,7 @@ def test_live_jpeg_delta_control_first_and_repair(client):
         prefill(ws, 1, dict(type="image", media_id="a"), "r0")
         for n, key, data, base in [(2, "b", b, a), (3, "c", c, b)]:
             image = dict(type="image", media_id=key)
-            msg = commit(n, policy="none", items=[dict(item(n), parts=[image])], base_revision=f"r{n-1}")
+            msg = commit(n, policy="none", items=[dict(item(n), parts=[image])], base_revision=f"r{n - 1}")
             ws.send_json(msg)
             read(ws, "input.accepted")
             delta = jpeg_upload(data, key, base=base)

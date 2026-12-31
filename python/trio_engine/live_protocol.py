@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from .live_media import (
+    JPEG_DEFLATE,
     MAX_BLOCK,
     MAX_CONTROL,
     MAX_HEADER,
@@ -95,6 +96,8 @@ class Session:
         if not isinstance(optional, list) or not all(isinstance(x, str) for x in optional):
             raise Fault("invalid_capabilities")
         self.capabilities = CAPS + (("audio_lookback",) if "audio_lookback" in required + optional else ())
+        if hub.jpeg_deflate and JPEG_DEFLATE in required + optional:
+            self.capabilities += (JPEG_DEFLATE,)
         if missing := set(required).difference(self.capabilities):
             raise Fault("missing_capabilities", missing=sorted(missing))
         self.id, self.token = secrets.token_hex(16), secrets.token_hex(32)
@@ -184,6 +187,7 @@ class Session:
             self.expiry.cancel()
             self.expiry = None
         self.writer = writer
+        self.media.bind_writer(JPEG_DEFLATE in self.capabilities)
         self.send(
             "session.ready",
             version=VERSION,
@@ -434,6 +438,7 @@ class Session:
                     self.staged.clear()
                     self.staged_bytes = 0
                     self.media = media
+                    self.media.bind_writer(JPEG_DEFLATE in self.capabilities)
             self.history = history
             self.used = positions
             self.version += 1
@@ -444,6 +449,8 @@ class Session:
                 self.send("input.committed", record=True, commit_id=job.key, **self.progress())
             if not generate:
                 self.applied = through
+                if not rotate:
+                    self.media.applied(items)
                 job.terminal = self.send(
                     "window.ready" if rotate else "input.applied",
                     record=True,
@@ -461,7 +468,7 @@ class Session:
                 input_revision=self.revision,
                 through_seq=through,
             )
-            self.generation = asyncio.create_task(self.generate(job, history, limit, stats))
+            self.generation = asyncio.create_task(self.generate(job, history, limit, stats, items))
             try:
                 await self.generation
             except asyncio.CancelledError:
@@ -495,7 +502,7 @@ class Session:
             **({"first_eos_id": stats["first_eos_id"]} if outcome == "silent" else {}),
         )
 
-    async def generate(self, job, history, limit, stats):
+    async def generate(self, job, history, limit, stats, items):
         index = 0
         chunks = []
         outcome, reason = "failed", "error"
@@ -507,6 +514,7 @@ class Session:
             if not applied:
                 applied = True
                 self.applied = self.committed
+                self.media.applied(items)
                 self.send("input.applied", record=True, **ids, **self.progress(), usage=usage(stats, self.used))
 
         try:
@@ -566,7 +574,8 @@ class Session:
 
 
 class Hub:
-    def __init__(self, live):
+    def __init__(self, live, *, jpeg_deflate=False):
+        self.jpeg_deflate = jpeg_deflate
         self.live = live
         self.sessions = {}
         self.cleanups = set()
