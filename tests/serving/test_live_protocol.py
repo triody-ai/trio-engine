@@ -287,6 +287,7 @@ def packet(raw, offset=0, end=None, key="a", digest=None, window=1, mime="image/
         {"sample_end": 331},
         {"sample_start": -1, "sample_end": 159},
         {"sample_start": None},
+        {"sample_start": 2**53, "sample_end": 2**53 + 160},
     ],
 )
 def test_live_media_descriptors_match_source_and_cached_references(client, invalid):
@@ -313,6 +314,33 @@ def test_live_media_descriptors_match_source_and_cached_references(client, inval
         read(ws, "input.accepted")
         error = read(ws, "error")
         assert error["code"] == "invalid_input" and error["committed_seq"] == 1
+        assert len(client.worker.calls) == 1
+
+
+def test_live_media_descriptor_failure_replays_and_preserves_window(client):
+    stream = io.BytesIO()
+    Image.new("RGB", (96, 64)).save(stream, format="PNG")
+    part = dict(type="image", media_id="a", width=96, height=64)
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws)
+        ws.send_bytes(packet(stream.getvalue()))
+        read(ws, "media.ready")
+        rotate = dict(
+            type="window.rotate",
+            window=2,
+            commit_id="bad",
+            base_revision="r0",
+            items=[dict(item(1), parts=[dict(part, height=96)])],
+            through_seq=1,
+            media_ids=["a"],
+        )
+        for _ in range(2):
+            ws.send_json(rotate)
+            error = read(ws, "error")
+            assert error["code"] == "invalid_input" and error["revision"] == "r0" and error["window"] == 1
+        assert not client.worker.calls
+        ws.send_json(dict(rotate, commit_id="ok", items=[dict(item(1), parts=[part])]))
+        assert read(ws, "window.ready")["window"] == 2
         assert len(client.worker.calls) == 1
 
 

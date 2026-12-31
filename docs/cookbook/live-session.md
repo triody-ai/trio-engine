@@ -147,6 +147,14 @@ upload. After one second, `media.missing` reports missing IDs and known
 half-open byte ranges. Repair gaps and retry the identical commit.
 No media upload independently triggers inference.
 
+Optional descriptors on each part describe the uploaded object. `byte_length`
+includes the file header. Image `width` and `height` use original pixels.
+For WAV, `sample_rate` and `channels` must match the source. Supply both
+`sample_start` and `sample_end` or omit both. The half-open interval must
+span the source frames before padding. Use nonnegative safe integers.
+A mismatch returns `invalid_input` before the commit or rotation takes effect,
+including when reusing cached media.
+
 Control messages are limited to 2 MiB, headers to 4 KiB, chunks to 64 KiB
 and objects to 8 MiB. WAV inputs also have a 2 MiB and 30 second limit.
 Each Window reserves up to 128 MiB of compressed media across 1,024 objects.

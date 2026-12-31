@@ -53,6 +53,8 @@ class Item:
     key: str
     value: object
     positions: int
+    # Before preview resizing or short-clip padding: (height, width) or (frames, channels).
+    source_shape: tuple[int, int] | None = None
 
 
 def image_grid(w, h, cap=8192):
@@ -98,7 +100,7 @@ def picture_bytes(data, cap=8192, *, remaining_pixels=None):
         img = source.convert("RGB")
         if img.size != (a * 32, b * 32) and cap < 8192:
             img = img.resize((a * 32, b * 32), Image.Resampling.BICUBIC)
-    return Item("image", f"img-{cap}-" + hashlib.sha256(data).hexdigest(), img, a * b)
+    return Item("image", f"img-{cap}-" + hashlib.sha256(data).hexdigest(), img, a * b, (h, w))
 
 
 def sound(data, rate=RATE):
@@ -113,7 +115,9 @@ def sound(data, rate=RATE):
     # 240. The encoder and grouping compress the resulting frames 16:1.
     samples_24 = (samples.size * 24000 + rate - 1) // rate
     positions = samples_24 // 3840 + 1
-    return Item("audio", f"pcm-{rate}-" + hashlib.sha256(data).hexdigest(), (samples, rate), positions)
+    return Item(
+        "audio", f"pcm-{rate}-" + hashlib.sha256(data).hexdigest(), (samples, rate), positions, (len(data) // 2, 1)
+    )
 
 
 def recording(ref):
