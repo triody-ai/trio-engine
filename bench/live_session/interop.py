@@ -42,7 +42,7 @@ class TextSession:
         check(event["type"] == kind, f"expected {kind}, received {event['type']} ({event.get('code')})")
         if kind != "session.ready":
             check(event["session_id"] == self.session, "wrong session")
-        if key:
+        if key or kind == "input.accepted":
             check(event["event_id"] == self.cursor + 1, "missing or repeated event")
             check(event["commit_id"] == key and event["window"] == self.window, "wrong input boundary")
             self.cursor += 1
@@ -113,6 +113,45 @@ class TextSession:
         self.revision, self.seq = ready["revision"], 0
 
 
+def check_recovery(session):
+    """Reject old writes, repair a hole, then replay the exact submission."""
+    n = session.seq + 1
+    request = dict(
+        type="input.commit",
+        commit_id="gap",
+        base_revision=session.revision,
+        window=session.window,
+        through_seq=n + 1,
+        items=[],
+        policy="none",
+    )
+
+    def reject(message, code):
+        session.send(**message)
+        error = session.read("error")
+        check(error["commit_id"] == message["commit_id"] and error["code"] == code, f"expected {code}")
+        check(error["scope"] == "commit" and error["retryable"] == (code == "missing_seq"), "invalid retry")
+        check(error["committed_seq"] == session.seq and error["revision"] == session.revision, "wrong boundary")
+        return error
+
+    reject(dict(request, commit_id="old", window=session.window - 1), "stale_window")
+    reject(dict(request, commit_id="rev", base_revision="obsolete"), "revision_conflict")
+    item = dict(seq=n, role="user", parts=[dict(type="text", text="west")])
+    session.send(type="input.append", window=session.window, items=[dict(item, seq=n + 1)])
+    check(session.read("input.accepted")["accepted_seq"] == session.seq, "advanced across gap")
+    check(reject(request, "missing_seq")["expected_seq"] == n, "wrong gap")
+    reject(dict(request, items=[item]), "commit_conflict")
+    session.send(type="input.append", window=session.window, items=[item])
+    check(session.read("input.accepted")["accepted_seq"] == n + 1, "gap repair")
+    session.send(**request)
+    check(session.read("input.committed", "gap")["committed_seq"] == n + 1, "wrong retry boundary")
+    terminal = session.read("input.applied", "gap")
+    check(terminal["applied_seq"] == n + 1 and terminal["revision"] != session.revision, "missing application")
+    session.send(**request)
+    check(session.read("input.applied") == terminal, "duplicate application")
+    session.revision, session.seq = terminal["revision"], n + 1
+
+
 def probe(port, model, token=None):
     options = {"proxy": None} if "proxy" in inspect.signature(connect).parameters else {}
     if token:
@@ -125,6 +164,7 @@ def probe(port, model, token=None):
         session.rotate("r")
         session.retry(request, terminal)
         _, _, after = session.submit("c", "north west north", "required")
+        check_recovery(session)
         session.send(type="session.close")
         session.read("session.closed")
         return session.executor, session.events, [before, after]
