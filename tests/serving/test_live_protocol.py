@@ -7,6 +7,7 @@ import json
 import threading
 import time
 import wave
+import zlib
 from types import SimpleNamespace
 
 import pytest
@@ -272,6 +273,65 @@ def packet(raw, offset=0, end=None, key="a", digest=None, window=1, mime="image/
         )
     ).encode()
     return len(head).to_bytes(4, "big") + head + raw[offset:end]
+
+
+def jpeg_upload(raw, key, *, base=None, scope="view", window=1, **fields):
+    msg = dict(
+        type="media.put",
+        offset=0,
+        total_bytes=len(raw),
+        mime_type="image/jpeg",
+        window=window,
+        media_id=key,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        jpeg_scope=scope,
+    )
+    payload = raw
+    if base is not None:
+        msg.update(encoding="jpeg_deflate_v1", base_sha256=hashlib.sha256(base).hexdigest())
+        payload = b""
+        for i in range(0, len(raw), 12288):
+            end = i + 12288 + 2048
+            z = zlib.compressobj(3, wbits=-15, zdict=base[max(0, end - 32768) : end])
+            block = z.compress(raw[i : i + 12288]) + z.flush()
+            payload += len(block).to_bytes(2, "big") + block
+    header = json.dumps(dict(msg, **fields)).encode()
+    return len(header).to_bytes(4, "big") + header + payload
+
+
+def jpeg(color):
+    stream = io.BytesIO()
+    Image.new("RGB", (192, 192), color).save(stream, format="JPEG")
+    return stream.getvalue()
+
+
+def test_live_jpeg_delta_control_first_and_repair(client):
+    a, b, c = map(jpeg, ["red", "blue", "green"])
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        assert "jpeg_deflate_v1" in start(ws, dict(OPEN, optional=["jpeg_deflate_v1"]))["capabilities"]
+        ws.send_bytes(jpeg_upload(a, "a"))
+        read(ws, "media.ready")
+        prefill(ws, 1, dict(type="image", media_id="a"), "r0")
+        for n, key, data, base in [(2, "b", b, a), (3, "c", c, b)]:
+            image = dict(type="image", media_id=key)
+            msg = commit(n, policy="none", items=[dict(item(n), parts=[image])], base_revision=f"r{n-1}")
+            ws.send_json(msg)
+            read(ws, "input.accepted")
+            delta = jpeg_upload(data, key, base=base)
+            ws.send_bytes(delta if n == 2 else delta[:-1])
+            if n == 3:
+                missing = read(ws, "media.missing")
+                assert missing["media_ids"] == [key] and missing["retryable"]
+                ws.send_bytes(jpeg_upload(data, key))
+                ws.send_json(msg)
+            assert read(ws, "media.ready")["media_id"] == key
+            if n == 3:
+                read(ws, "input.accepted")
+            read(ws, "input.committed")
+            applied = read(ws, "input.applied")
+            ws.send_json(msg)
+            assert read(ws, "input.applied") == applied
+        assert len(client.worker.calls) == 3
 
 
 @pytest.mark.parametrize(
