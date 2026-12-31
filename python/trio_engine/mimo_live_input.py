@@ -38,6 +38,13 @@ class LivePrompt:
 
     def append(self, items, media, *, generate, history=False):
         chunks, attachments = [], []
+        pending = []
+
+        def flush():
+            if pending:
+                chunks.append(_text("".join(pending)))
+                pending.clear()
+
         objects = self.objects.copy()
         role = None
         for item in items:
@@ -47,19 +54,21 @@ class LivePrompt:
             current = "assistant" if source == "assistant" else "user"
             if current != role or current == "assistant":
                 if role is not None:
+                    flush()
                     chunks.append(END)
                 chunks.append(ANSWER if current == "assistant" else "<|im_start|>user\n")
                 role = current
             for part in item["parts"]:
                 kind = part["type"]
                 if kind == "text":
-                    chunks.append(_text(part["text"]))
+                    pending.append(_text(part["text"]))
                 elif kind == "tool_result" and source == "tool":
                     value = part.get("text")
                     if value is None:
                         value = json.dumps({"action_id": part["action_id"], "status": part["status"]})
-                    chunks.append(_text(value))
+                    pending.append(_text(value))
                 elif kind in ("image", "audio"):
+                    flush()
                     key = part["media_id"]
                     if key not in objects:
                         data = media[key]
@@ -76,6 +85,7 @@ class LivePrompt:
                 else:
                     raise ValueError("invalid Live part")
         if role is not None:
+            flush()
             chunks.append(END)
         if generate:
             chunks.append(ANSWER)
@@ -87,7 +97,15 @@ class LivePrompt:
         if ids is None:
             # Cancelled calls may only have a settled visible prefix. It
             # cannot retain speculative KV and must be rebuilt from text.
-            ids = self._ids(_text(text) + END)
+            # A generated marker must stay visible, never become a new
+            # media placeholder when re-encoding a cancelled prefix.
+            ids = []
+            for index, piece in enumerate(text.split("<|")):
+                if index:
+                    ids.extend(self._ids("<"))
+                    piece = "|" + piece
+                ids.extend(self._ids(piece))
+            ids.extend(self._ids(END))
         else:
             end = self._ids(END)
             if ids[-len(end) :] != end:

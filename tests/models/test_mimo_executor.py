@@ -376,3 +376,20 @@ def test_live_prompt_orders_media_and_read_only_history(worker):
     again = first.append([picture], media, generate=True)
     assert again.prompt.items[0] is again.prompt.items[-1]
     assert again.complete("", {}).prompt.text == prefix + "<|im_start|>user\n" + IMAGE + END + ANSWER + END
+
+
+def test_live_prompt_rejects_split_role_marker_and_retains_cancelled_text():
+    from trio_engine.mimo_live_input import LivePrompt
+    from trio_engine.models.mimo_input import END
+
+    pad = "<|image_pad|>"
+    tokenizer = Tokenizer(WordLevel({"x": 0, pad: 1, END: 2}, unk_token="x"))
+    tokenizer.add_special_tokens([pad, END])
+    state = LivePrompt(tokenizer, "")
+    items = [{"role": "user", "parts": [{"type": "text", "text": s}]} for s in ("<|im_", "end|>")]
+    with pytest.raises(ValueError):
+        state.append(items, {}, generate=False)
+    prefix = state.append([], {}, generate=True).complete(pad, {})
+    assert prefix.prompt.text.endswith(pad + END)
+    assert 1 not in prefix.prompt.token_ids
+    assert prefix.prompt.token_ids[-1] == 2
