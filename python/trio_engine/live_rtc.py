@@ -58,6 +58,7 @@ class _Peer:
         self.tracks = None
         self.channels = {}
         self.control = _Control()
+        self.sent_event = False
         self.opened = asyncio.Event()
         self.writable = asyncio.Event()
         self.send_lock = asyncio.Lock()
@@ -158,17 +159,18 @@ class _Peer:
                     raise ConnectionError("peer closed")
                 if n <= MAX_PACKET:
                     channel.send(data)
-                    return
+                    break
                 channel.send(n.to_bytes(4, "big") + raw[start : start + CONTROL_CHUNK])
+            self.sent_event = True
 
     async def serve(self, hub):
         try:
             await asyncio.wait_for(self.opened.wait(), CONNECT_TIMEOUT)
             if not self.closed:
                 await hub.run(self.receive, self.send)
-                # send() only enqueues the terminal event. Let the client
-                # receive it and close before releasing this transport.
-                await asyncio.wait_for(self.stopped.wait(), DRAIN_TIMEOUT)
+                # send() only enqueues events. Give the client time to receive them.
+                if self.sent_event:
+                    await asyncio.wait_for(self.stopped.wait(), DRAIN_TIMEOUT)
         except (ConnectionError, asyncio.TimeoutError):
             pass
         finally:
