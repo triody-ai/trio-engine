@@ -19,6 +19,26 @@ def _text(value):
     return value
 
 
+def _check_source(part, obj, size):
+    def match(name, expected):
+        if name in part and (type(part[name]) is not int or part[name] != expected):
+            raise ValueError(f"conflicting media {name}")
+
+    match("byte_length", size)
+    if obj.kind == "image":
+        height, width = obj.source_shape
+        match("width", width)
+        match("height", height)
+    else:
+        frames, channels = obj.source_shape
+        match("sample_rate", obj.value[1])
+        match("channels", channels)
+        if "sample_start" in part or "sample_end" in part:
+            start, end = part.get("sample_start"), part.get("sample_end")
+            if type(start) is not int or type(end) is not int or not 0 <= start < end < 2**53 or end - start != frames:
+                raise ValueError("conflicting media sample interval")
+
+
 class LivePrompt:
     def __init__(self, tokenizer, instructions: str, *, prompt=None, objects=None):
         self.tokenizer = tokenizer
@@ -91,6 +111,7 @@ class LivePrompt:
                         else:
                             obj = recording_bytes(data)
                         objects[key] = cap, obj
+                    _check_source(part, obj, len(media[key]))
                     chunks.append(IMAGE if kind == "image" else AUDIO)
                     attachments.append(obj)
                 else:
