@@ -89,6 +89,20 @@ def test_live_data_channels(monkeypatch):
     asyncio.run(asyncio.wait_for(exercise(run, client), 15))
 
 
+def test_idle_peer_closes_when_hub_returns(monkeypatch):
+    monkeypatch.delenv("TRIO_LIVE_ICE_SERVERS", raising=False)
+    connected = asyncio.Event()
+
+    async def run(receive, send):
+        await connected.wait()
+
+    async def client(control, media, replies, closed):
+        connected.set()
+        await asyncio.wait_for(closed.wait(), 2)
+
+    asyncio.run(asyncio.wait_for(exercise(run, client), 15))
+
+
 @pytest.mark.parametrize("fault", ["unordered", "truncated", "mixed"])
 def test_live_channel_rejects_invalid_frames(monkeypatch, fault):
     monkeypatch.delenv("TRIO_LIVE_ICE_SERVERS", raising=False)
