@@ -15,10 +15,12 @@ from trio_engine.live_rtc import rtc_routes, shutdown
 rtc = pytest.importorskip("aiortc")
 
 
-async def exercise(run, client_task, *, ordered=True):
+async def exercise(run, client_task, *, ordered=True, tracks=()):
     hub = SimpleNamespace(run=run)
     app = Starlette(routes=rtc_routes(hub), middleware=[Middleware(_Keyed, key="local")])
     pc = rtc.RTCPeerConnection(rtc.RTCConfiguration(iceServers=[]))
+    for track in tracks:
+        pc.addTransceiver(track, direction="sendonly")
     channels = [pc.createDataChannel(name, ordered=ordered) for name in ("live.control", "live.media")]
     replies = asyncio.Queue()
     opened = asyncio.Event()
@@ -32,6 +34,8 @@ async def exercise(run, client_task, *, ordered=True):
         await pc.setLocalDescription(await pc.createOffer())
         desc = pc.localDescription
         body = {"type": desc.type, "sdp": desc.sdp}
+        if tracks:
+            body["tracks"] = [track.kind for track in tracks]
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
             path = "/v1/live/rtc"
             assert (await client.post(path, json=body)).status_code == 401
@@ -40,7 +44,9 @@ async def exercise(run, client_task, *, ordered=True):
             assert (await client.post(path, content=b"x" * 262145)).status_code == 413
             answer = await client.post(path, json=body)
             assert answer.status_code == 200
-            await pc.setRemoteDescription(rtc.RTCSessionDescription(**answer.json()))
+            negotiated = answer.json()
+            assert negotiated.pop("tracks", []) == body.get("tracks", [])
+            await pc.setRemoteDescription(rtc.RTCSessionDescription(**negotiated))
         if ordered:
             await opened.wait()
         await client_task(*channels, replies, closed)
@@ -101,3 +107,71 @@ def test_live_channel_rejects_invalid_frames(monkeypatch, fault):
 
     asyncio.run(asyncio.wait_for(exercise(run, client, ordered=fault != "unordered"), 15))
     assert all(item is None for item in received)
+
+
+def test_selected_tracks(monkeypatch):
+    import io
+    import wave
+
+    from aiortc.rtp import RtpPacket
+
+    monkeypatch.delenv("TRIO_LIVE_ICE_SERVERS", raising=False)
+    original = RtpPacket.serialize
+    timestamps = {}
+
+    def serialize(packet, *args, **kwargs):
+        timestamps.setdefault(packet.ssrc, packet.timestamp)
+        return original(packet, *args, **kwargs)
+
+    monkeypatch.setattr(RtpPacket, "serialize", serialize)
+    sources = [rtc.VideoStreamTrack(), rtc.AudioStreamTrack()]
+    ssrc = {}
+    original_add = rtc.RTCPeerConnection.addTransceiver
+
+    def add(pc, source, **kwargs):
+        transceiver = original_add(pc, source, **kwargs)
+        ssrc[source.kind] = transceiver.sender._ssrc
+        return transceiver
+
+    monkeypatch.setattr(rtc.RTCPeerConnection, "addTransceiver", add)
+
+    async def run(receive, send):
+        await send({"type": "session.ready", "window": 1})
+        for kind in ("video", "audio"):
+            raw = await receive()
+            n = int.from_bytes(raw[:4], "big")
+            header = json.loads(raw[4 : 4 + n])
+            data = raw[4 + n :]
+            assert header["type"] == "media.put"
+            assert header["media_id"] == kind and header["total_bytes"] == len(data)
+            if kind == "video":
+                assert data.startswith(b"\x89PNG")
+            else:
+                with wave.open(io.BytesIO(data)) as wav:
+                    assert (wav.getnchannels(), wav.getframerate(), wav.getnframes()) == (1, 16000, 640)
+            await send({"type": "media.ready", "media_id": kind})
+        await receive()
+
+    async def client(control, media, replies, closed):
+        assert json.loads(await replies.get())["type"] == "session.ready"
+        for kind in ("video", "audio"):
+            while ssrc[kind] not in timestamps:
+                await asyncio.sleep(0.005)
+            msg = dict(
+                type="track.bind",
+                kind=kind,
+                media_id=kind,
+                window=1,
+                rtp_timestamp=timestamps[ssrc[kind]],
+                samples=1920,
+            )
+            control.send(json.dumps(msg))
+            assert json.loads(await replies.get()) == {"type": "media.ready", "media_id": kind}
+        msg["rtp_timestamp"] = (msg["rtp_timestamp"] + 1) % 2**32
+        control.send(json.dumps(msg))
+        assert json.loads(await replies.get())["type"] == "media.missing"
+        msg["window"] = 2
+        control.send(json.dumps(msg))
+        assert json.loads(await replies.get())["code"] == "invalid_track_binding"
+
+    asyncio.run(asyncio.wait_for(exercise(run, client, tracks=sources), 10))

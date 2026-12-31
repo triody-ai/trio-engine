@@ -55,6 +55,7 @@ class _Peer:
 
     def __init__(self, pc):
         self.pc = pc
+        self.tracks = None
         self.channels = {}
         self.control = _Control()
         self.opened = asyncio.Event()
@@ -122,6 +123,16 @@ class _Peer:
             self.opened.set()
 
     async def receive(self):
+        while self.tracks and not self.closed:
+            block = next(self.tracks.blocks, None)
+            if block is not None:
+                return block
+            packet = await self._read()
+            if not await self.tracks.bind(packet, self.send):
+                return packet
+        return await self._read()
+
+    async def _read(self):
         if self.closed:
             return None
         packet = await self.queue.get()
@@ -130,6 +141,8 @@ class _Peer:
         return packet
 
     async def send(self, event):
+        if self.tracks and event.get("type") in ("session.ready", "window.ready"):
+            self.tracks.activate(event.get("window"))
         data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
         raw = data.encode()
         n = len(raw)
@@ -160,6 +173,8 @@ class _Peer:
             pass
         finally:
             self.disconnect()
+            if self.tracks:
+                await self.tracks.close()
             await self.pc.close()
 
 
@@ -188,6 +203,14 @@ def rtc_routes(hub):
             or "m=application " not in body["sdp"]
         ):
             return JSONResponse({"error": "expected a Live data channel offer"}, 400)
+        kinds = body.get("tracks", [])
+        if (
+            not isinstance(kinds, list)
+            or len(kinds) > 2
+            or any(k not in ("audio", "video") for k in kinds)
+            or len(set(kinds)) != len(kinds)
+        ):
+            return JSONResponse({"error": "invalid track selection"}, 400)
         if len(hub.rtc_peers) >= MAX_PEERS:
             return JSONResponse({"error": "too many Live peers"}, 503)
         urls = os.getenv("TRIO_LIVE_ICE_SERVERS", "")
@@ -202,8 +225,15 @@ def rtc_routes(hub):
         try:
             try:
                 await pc.setRemoteDescription(RTCSessionDescription(sdp=body["sdp"], type="offer"))
-                if pc.sctp is None or pc.getTransceivers():
-                    return JSONResponse({"error": "only data channels were negotiated"}, 400)
+                if pc.sctp is None or sorted(t.kind for t in pc.getTransceivers()) != sorted(kinds):
+                    return JSONResponse({"error": "tracks do not match offer"}, 400)
+                if kinds:
+                    from .live_tracks import Tracks
+
+                    peer.tracks = Tracks()
+                    for transceiver in pc.getTransceivers():
+                        transceiver.direction = "recvonly"
+                        peer.tracks.attach(transceiver.receiver)
                 await pc.setLocalDescription(await pc.createAnswer())
             except (ValueError, AttributeError, AssertionError, IndexError, KeyError, TypeError):
                 return JSONResponse({"error": "invalid Live SDP"}, 400)
@@ -218,10 +248,14 @@ def rtc_routes(hub):
                     log.warning("Live WebRTC connection stopped: %s", type(job.exception()).__name__)
 
             task.add_done_callback(finished)
-            return JSONResponse({"type": "answer", "sdp": pc.localDescription.sdp})
+            return JSONResponse(
+                {"type": "answer", "sdp": pc.localDescription.sdp, **({"tracks": kinds} if kinds else {})}
+            )
         finally:
             if hub.rtc_peers.get(peer) is None:
                 hub.rtc_peers.pop(peer, None)
+                if peer.tracks:
+                    await peer.tracks.close()
                 await pc.close()
 
     return [Route("/v1/live/rtc", offer, methods=["POST"])]
