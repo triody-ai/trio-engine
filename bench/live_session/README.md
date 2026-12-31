@@ -18,7 +18,9 @@ Its character counts, first EOS and action rates are synthetic.
 
 The Python grid uses normalized coordinates. For Taco's desktop harness,
 start a separate fixture with `--pixels` to return coordinates in the
-latest image's pixel space. Use a controlled screen with one blue target.
+latest image's pixel space. With the typed cue `连续点击蓝色方格`, the
+fixture registers a task in its first reply so passive observations can
+wake the harness. Use a controlled screen with one blue target.
 Do not attach this worker to an unrestricted desktop.
 
 For model measurements, point the client at a dedicated native server.

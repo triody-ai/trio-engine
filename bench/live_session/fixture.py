@@ -15,16 +15,16 @@ from trio_engine.mimo import Live, application
 from trio_engine.models.mimo_input import AUDIO, IM_END_ID, IMAGE
 
 
-def greeting(turn):
+def requested(turn, prefix):
     # Taco renders tool receipts and typed input together. Ignore quoted commands.
-    if turn.lstrip().startswith("你好"):
+    if turn.lstrip().startswith(prefix):
         return True
     for start in re.finditer(r'\{"role":"user",', turn):
         try:
             item, _ = json.JSONDecoder().raw_decode(turn, start.start())
         except json.JSONDecodeError:
             continue
-        if not item.get("resultOf") and str(item.get("text", "")).strip().startswith("你好"):
+        if not item.get("resultOf") and str(item.get("text", "")).strip().startswith(prefix):
             return True
     return False
 
@@ -32,7 +32,9 @@ def greeting(turn):
 def decide(prompt, media, pixels):
     # A receipt without fresh pixels never authorizes clicking the last image again.
     turn = prompt.rsplit("<|im_start|>user\n", 1)[-1]
-    if greeting(turn) or (AUDIO in turn and any(samples.any() for samples, _ in media["audio"][-turn.count(AUDIO) :])):
+    if requested(turn, "你好") or (
+        AUDIO in turn and any(samples.any() for samples, _ in media["audio"][-turn.count(AUDIO) :])
+    ):
         return "text1 white 12 42,60:你好"
     if IMAGE in turn:
         image = media["image"][-1]
@@ -40,7 +42,8 @@ def decide(prompt, media, pixels):
         y, x = np.nonzero((b > 160) & (b - r > 85) & (b - g > 45))
         if x.size > 100:
             if pixels:
-                return f"move{round(x.mean())},{round(y.mean())}\nclick"
+                task = "request v1 蓝格\n" if requested(turn, "连续点击蓝色方格") else ""
+                return task + f"move{round(x.mean())},{round(y.mean())}\nclick"
             u = round((x.mean() + 0.5) * 999 / image.width)
             v = round((y.mean() + 0.5) * 999 / image.height)
             return f"move{u},{v}\nclick"

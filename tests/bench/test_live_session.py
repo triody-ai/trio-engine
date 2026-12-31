@@ -174,6 +174,8 @@ def test_desktop_scope_uses_current_image_pixels(grid):
     with TestClient(fixture("test", pixels=True)) as client, connection(client) as socket:
         live = grid.Session(socket)
         live.open()
+        first = live.step(dict(type="text", text='{"role":"user","text":"连续点击蓝色方格"}'), grid.screen(0)[0])
+        assert first.text.startswith("request v1 蓝格\nmove")
         image, (x, y) = grid.screen(1)
         result = live.step(dict(type="text", text="click"), image)
         move = grid.ACTION.fullmatch(result.text)
