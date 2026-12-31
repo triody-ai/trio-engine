@@ -147,6 +147,14 @@ upload. After one second, `media.missing` reports missing IDs and known
 half-open byte ranges. Repair gaps and retry the identical commit.
 No media upload independently triggers inference.
 
+### Lossless JPEG transfer (draft)
+
+The optional `jpeg_deflate_v1` capability allows a client to send a JPEG
+relative to a confirmed JPEG in the same window. The media ID, byte count
+and digest refer to the complete new JPEG. The receiver must verify the
+restored content before a commit can use it. Send the full JPEG on a cache
+miss or when the compressed form does not fit in one chunk.
+
 Optional descriptors on each part describe the uploaded object. `byte_length`
 includes the file header. Image `width` and `height` use original pixels.
 For WAV, `sample_rate` and `channels` must match the source. Supply both
