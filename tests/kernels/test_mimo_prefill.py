@@ -161,6 +161,24 @@ def test_gate_scale_tiles_preserve_bytes_and_skip_unused_experts():
     assert (out[:, 1] == 99).all()
 
 
+@pytest.mark.parametrize("paired", [False, True])
+def test_warmup_reaches_short_and_wide_prefill(monkeypatch, paired):
+    pytest.importorskip("triton")
+    from trio_engine.kernels import mimo_grouped
+
+    weights = object()
+    calls = []
+
+    def record(x, ids, mix, matrices, *, paired=False):
+        assert matrices is weights
+        assert ids.shape == mix.shape == (len(x), 8)
+        calls.append((len(x) > 512, paired))
+
+    monkeypatch.setattr(mimo_grouped, "direct", record)
+    mimo_grouped.warm_direct(torch.device("cpu"), weights, paired=paired)
+    assert calls == [(True, paired), (False, False)]
+
+
 @pytest.mark.parametrize("n", [514, 747, 748, 1024])
 def test_wide_linear_keeps_both_projection_shapes(n):
     x, w = torch.randn(n, 64), torch.randn(23, 64)
