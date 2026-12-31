@@ -214,3 +214,51 @@ Run the [closed-loop comparison](https://github.com/triody-ai/trio-engine/blob/m
 the [independent text peer](https://github.com/triody-ai/trio-engine/blob/mimo-flash-duplex/bench/live_session/INTEROP.md) locally.
 Scripted behavior and tiny CPU weights test the contract. Production model
 quality, GPU latency and public-network transport need separate measurements.
+
+## Reuse a short speech prefix
+
+Request `audio_lookback` in `session.open.optional` and check
+`session.ready.capabilities` before using it. Use `required` instead when the
+application cannot operate without the extension. Without negotiation,
+continue sending only fresh audio.
+
+A Harness can supply read-only context at a speech boundary. Upload a WAV
+containing only new samples. Keep the same `source` and `audio_lane` while
+capture is continuous. Change the lane when the microphone, segment or
+screen target changes. The following part adds 3,200 fresh samples. It
+borrows 12,800 samples from the preceding committed WAV for the encoder.
+
+```json
+{
+  "type": "audio", "source": "microphone", "audio_lane": "mic-7",
+  "sample_rate": 16000, "channels": 1,
+  "media_id": "clip-b", "sample_start": 16000, "sample_end": 19200,
+  "audio_lookback": [
+    {"media_id": "clip-a", "sample_start": 3200, "sample_end": 16000}
+  ]
+}
+```
+
+Keep the original timeline in sample units. The Harness supplies the
+model-facing cue `{"window":{"from":3200,"fresh":16000,"end":19200}}`.
+Only fresh samples can carry a new instruction. Do not renew an action
+grant from replayed audio. Reference at most 32 contiguous slices in
+order. The combined span with a prefix may not exceed one second. Longer
+new speech stays intact without a prefix. Do not borrow across a Window
+boundary or after an action.
+
+Use the same nonempty `source` and `audio_lane` strings for every eligible
+clip, including the first clip. Include the sample rate, channel count,
+start and end. Only the first scoped clip in a commit may reference a
+prefix. Each reference names the original upload and its absolute range,
+never a previously assembled waveform. Only the oldest slice can be
+trimmed. A visible response, cancellation, failed generation, tool receipt
+or rotation ends continuity. A silent response or `none` prefill keeps it.
+An invalid reference fails before the history advances.
+
+For these clips, `usage.audio_windows` reports the actual ranges in order.
+`audio_new_samples` and `audio_lookback_samples` count the fresh and borrowed
+samples separately. `audio_positions` counts model positions for the whole
+assembled waveform, excluding template markers. The source upload and
+old KV stay unchanged. The joined waveform still costs acoustic encoding
+and new model positions.

@@ -31,6 +31,7 @@ class Worker:
         self.mode = "reply"
 
     async def generate(self, prompt, media, uuids, *, limit, request_id, prefill_only, owner):
+        self.audio = media.get("audio", [])
         self.calls.append(("".join(map(chr, prompt)), uuids, owner, limit))
         self.owner = owner
         stats = self.stats[request_id] = dict(prompt_tokens=len(prompt), generated_tokens=0, cached_tokens=0)
@@ -342,6 +343,199 @@ def test_live_media_descriptor_failure_replays_and_preserves_window(client):
         ws.send_json(dict(rotate, commit_id="ok", items=[dict(item(1), parts=[part])]))
         assert read(ws, "window.ready")["window"] == 2
         assert len(client.worker.calls) == 1
+
+
+def clip(ws, key, start, pcm, rate=16000, **fields):
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as wav:
+        wav.setparams((1, 2, rate, 0, "NONE", ""))
+        wav.writeframes(pcm)
+    ws.send_bytes(packet(stream.getvalue(), key=key, mime="audio/wav"))
+    read(ws, "media.ready")
+    return dict(
+        dict(
+            type="audio",
+            source="microphone",
+            channels=1,
+            sample_rate=rate,
+            media_id=key,
+            audio_lane="mic-7",
+            sample_start=start,
+            sample_end=start + len(pcm) // 2,
+        ),
+        **fields,
+    )
+
+
+def span(part, start=None):
+    return dict(
+        media_id=part["media_id"],
+        sample_start=part["sample_start"] if start is None else start,
+        sample_end=part["sample_end"],
+    )
+
+
+def prefill(ws, n, part, base):
+    msg = commit(n, policy="none", items=[dict(item(n), parts=[part])], base_revision=base)
+    ws.send_json(msg)
+    read(ws, "input.accepted")
+    read(ws, "input.committed")
+    return msg, read(ws, "input.applied")
+
+
+def test_audio_lookback_after_silence_and_resume(client):
+    # A 10 ms clip gets padded internally. Its borrowed samples must not include that padding.
+    pcm = bytes(range(256)) * 150
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        ready = start(ws, dict(OPEN, optional=["audio_lookback", "future"]))
+        assert "audio_lookback" in ready["capabilities"] and "future" not in ready["capabilities"]
+        a = clip(ws, "a", 0, pcm[:28_800])
+        prefill(ws, 1, a, "r0")
+        b = clip(ws, "b", 14400, pcm[28800:29120], audio_lookback=[span(a)])
+        client.worker.mode = "silent"
+        ws.send_json(commit(2, base_revision="r1", items=[dict(item(2), parts=[b])]))
+        for name in ("input.accepted", "input.committed", "response.started", "input.applied"):
+            read(ws, name)
+        done = read(ws, "response.done")
+        assert done["outcome"] == "silent"
+        assert done["usage"]["audio_new_samples"] == 160
+        assert done["usage"]["audio_lookback_samples"] == 14400
+        with client.websocket_connect(URL, headers=AUTH) as new:
+            rebound = start(new, resume(ready, done["event_id"]))
+            assert "audio_lookback" in rebound["capabilities"]
+            c = clip(new, "c", 14560, pcm[29120:], audio_lookback=[span(a, 3200), span(b)])
+            msg, applied = prefill(new, 3, c, done["revision"])
+            usage = applied["usage"]
+            assert usage["audio_windows"] == [{"from": 3200, "fresh": 14560, "end": 19200}]
+            assert usage["audio_positions"] == 7
+            assert usage["audio_new_samples"] == 4640 and usage["audio_lookback_samples"] == 11360
+            new.send_json(msg)
+            assert read(new, "input.applied") == applied
+            assert len(client.worker.calls) == 3
+            originals = [((samples * 32768).astype("<i2").tobytes()) for samples, _ in client.worker.audio]
+            assert originals == [pcm[:28800], pcm[:29120], pcm[6400:]]
+            assert len(set(client.worker.calls[-1][1]["audio"])) == 3
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "wrong_lane",
+        "source",
+        "gap",
+        "overlap",
+        "rate",
+        "order",
+        "slice",
+        "bound",
+        "action",
+        "cancel",
+        "upload",
+        "missing",
+        "same_commit",
+    ],
+)
+def test_audio_lookback_requires_contiguous_committed_speech(client, failure):
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws, dict(OPEN, required=["audio_lookback"]))
+        a = clip(ws, "a", 0, bytes(16_000))
+        b = clip(ws, "b", 8000, bytes(8_000))
+        prefill(ws, 1, a, "r0")
+        revision = "r2"
+        if failure in ("action", "cancel"):
+            if failure == "cancel":
+                client.worker.mode = "cancel"
+            ws.send_json(commit(2, base_revision="r1", items=[dict(item(2), parts=[b])]))
+            for event in (
+                "input.accepted",
+                "input.committed",
+                "response.started",
+                "input.applied",
+                "output.delta",
+            ):
+                delta = read(ws, event)
+            if failure == "cancel":
+                ws.send_json(dict(type="response.cancel", response_id=delta["response_id"]))
+            else:
+                read(ws, "output.item_done")
+            revision = read(ws, "response.done")["revision"]
+        elif failure in ("upload", "same_commit"):
+            revision = "r1"
+        else:
+            prefill(ws, 2, b, "r1")
+        refs = [span(a), span(b)]
+        first = {"gap": 12001, "overlap": 11999}.get(failure, 12000)
+        c = clip(
+            ws,
+            "c",
+            first,
+            bytes(8002 if failure == "bound" else 8000),
+            rate=24000 if failure == "rate" else 16000,
+            audio_lookback=refs,
+        )
+        if failure == "wrong_lane":
+            c["audio_lane"] = "other"
+        if failure == "source":
+            c["source"] = "other"
+        if failure == "order":
+            refs.reverse()
+        if failure == "slice":
+            refs[0]["sample_end"] -= 1
+        if failure == "missing":
+            refs[1]["media_id"] = "other"
+        n = 2 if revision == "r1" else 3
+        parts = [b, c] if failure == "same_commit" else [c]
+        ws.send_json(commit(n, base_revision=revision, items=[dict(item(n), parts=parts)], policy="none"))
+        read(ws, "input.accepted")
+        error = read(ws, "error")
+        assert error["code"] == "invalid_input" and error["revision"] == revision
+        assert len(client.worker.calls) == n - 1
+
+
+def test_audio_lookback_reused_id_is_bound_to_the_correct_interval(client):
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws, dict(OPEN, optional=["audio_lookback"]))
+        a = clip(ws, "same", 0, bytes(3200))
+        prefill(ws, 1, a, "r0")
+        b = dict(a, sample_start=1600, sample_end=3200, audio_lookback=[span(a)])
+        _, applied = prefill(ws, 2, b, "r1")
+        assert applied["usage"]["audio_new_samples"] == 1600
+        assert applied["usage"]["audio_lookback_samples"] == 1600
+        assert len(set(client.worker.calls[-1][1]["audio"])) == 2
+        c = dict(b, sample_start=3200, sample_end=4800)
+        ws.send_json(commit(3, base_revision="r2", items=[dict(item(3), parts=[c])]))
+        read(ws, "input.accepted")
+        assert read(ws, "error")["code"] == "invalid_input"
+
+
+def test_audio_lookback_must_be_negotiated_and_does_not_cross_rotation(client):
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        assert "audio_lookback" not in start(ws)["capabilities"]
+        a = clip(ws, "a", 0, bytes(6400))
+        ws.send_json(commit(items=[dict(item(1), parts=[a])]))
+        read(ws, "input.accepted")
+        assert read(ws, "error")["code"] == "invalid_input"
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws, dict(OPEN, optional=["audio_lookback"]))
+        a = clip(ws, "a", 0, bytes(6400))
+        prefill(ws, 1, a, "r0")
+        b = clip(ws, "b", 3200, bytes(6400), audio_lookback=[span(a)])
+        rotate = dict(
+            type="window.rotate",
+            window=2,
+            commit_id="switch",
+            base_revision="r1",
+            items=[dict(item(1), parts=[b])],
+            through_seq=1,
+            media_ids=["a", "b"],
+        )
+        ws.send_json(rotate)
+        assert read(ws, "error")["code"] == "invalid_input"
+        ws.send_json(dict(rotate, commit_id="next", items=[dict(item(1), parts=[a])]))
+        assert read(ws, "window.ready")["window"] == 2
+        ws.send_json(commit(2, window=2, base_revision="r2", items=[dict(item(2), parts=[b])]))
+        read(ws, "input.accepted")
+        assert read(ws, "error")["code"] == "invalid_input"
 
 
 def test_media_gap_repair_conflicts_rotation_and_isolation(client):
