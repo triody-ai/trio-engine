@@ -24,6 +24,16 @@ The context default is 32,768. The large setting above admits up to 524,288 posi
 .mimo/bin/python -c 'from trio_engine.mimo import MODEL, start; start(MODEL, context=524288, memory=180<<30)'
 ```
 
+## Experimental speech attention
+
+Set `TRIO_MIMO_TILED_AUDIO=1` to test the BF16 audio tokenizer on SM103. The
+worker warms 128, 256 and 384-row attention layouts once during startup.
+This trades startup time and extra computation on short clips for fewer
+first-use stalls. Only attention pads to the next layout. Causal masking
+hides the extra keys and the output is cropped before projection. Packed
+inputs, clips above 384 attention rows and `TRIO_REFERENCE_KERNELS=1`
+keep the original path. The experiment is off by default.
+
 ## Execution boundary
 
 The service runs Trio's native image and speech encoders, hybrid MiMo decoder, paged KV and Rust scheduler. Each local attention layer retains its sliding state while global layers retain the active prefix. The worker keeps immutable attachments separate from physical KV. Each new media position enters the decoder through an encoder page. The executor supports one device and one active connection. An additional concurrent request is refused. `--enforce-eager` disables expert and media graph capture.
