@@ -568,13 +568,13 @@ class Admission:
             live.active -= 1
 
 
-def application(live, *, lifespan=None, api_key=None):
+def application(live, *, lifespan=None, api_key=None, jpeg_deflate=False):
     from starlette.middleware import Middleware
 
     from .live_protocol import Hub
     from .live_rtc import rtc_routes, shutdown
 
-    hub = Hub(live)
+    hub = Hub(live, jpeg_deflate=jpeg_deflate)
 
     @asynccontextmanager
     async def serving_session(app):
@@ -731,7 +731,9 @@ def build(
         finally:
             live.worker.shutdown()
 
-    return application(live, lifespan=lifespan, api_key=api_key), live
+    return application(
+        live, lifespan=lifespan, api_key=api_key, jpeg_deflate=os.getenv("TRIO_LIVE_JPEG_DEFLATE") == "1"
+    ), live
 
 
 @contextmanager

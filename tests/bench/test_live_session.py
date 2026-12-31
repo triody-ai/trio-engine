@@ -195,3 +195,29 @@ def test_receipt_echo_is_not_a_greeting(grid, client):
             live.submit([dict(type="text", text=echo)], "auto")
             result, done = live.settle()
             assert not result.text and done["outcome"] == "silent"
+
+
+def test_text_interop_retry_after_gap(grid, client):
+    from bench.live_session import interop, word_peer
+
+    with connection(client) as socket:
+        session = interop.TextSession(socket, grid.MODEL)
+        session.rotate("r")
+        interop.check_recovery(session)
+        session.send(type="session.close")
+        session.read("session.closed")
+    with word_peer.loopback() as port:
+        executor, events, words = interop.probe(port, word_peer.MODEL)
+    assert executor == "word-pairs"
+    assert words == ["east", "west"]
+    assert events[-4:] == session.events[-4:]
+
+
+def test_text_controls_over_websocket(grid):
+    from bench.live_session import interop, word_peer
+
+    with word_peer.loopback() as port:
+        executor, events = interop.probe_controls(port, word_peer.MODEL)
+    assert executor == "word-pairs"
+    assert [kind for kind, *_ in events].count("response.started") == 1
+    assert events[-1][0] == "input.applied"
