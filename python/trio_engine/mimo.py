@@ -131,7 +131,7 @@ class Live:
             raise ValueError("live context exhausted: too many media items")
         return prompt.size(self.tokenizer)
 
-    async def generate(self, prompt, limit, *, silent=False, result=None, owner=None):
+    async def generate(self, prompt, limit, *, silent=False, result=None, owner=None, capture_ids=False):
         key = uuid.uuid4().hex
         t = time.perf_counter()
         started = False
@@ -153,6 +153,8 @@ class Live:
             stats = generation_stats(raw)
             if result is not None:
                 result.update(stats)
+                if capture_ids and "generated_token_ids" in raw:
+                    result["generated_token_ids"] = raw["generated_token_ids"]
                 if raw.get("finish_reason") in ("stop", "length"):
                     result["finish_reason"] = raw["finish_reason"]
             for k in (
@@ -568,6 +570,22 @@ class Admission:
 def application(live, *, lifespan=None, api_key=None):
     from starlette.middleware import Middleware
 
+    from .live_protocol import Hub
+    from .live_rtc import rtc_routes, shutdown
+
+    hub = Hub(live)
+
+    @asynccontextmanager
+    async def serving_session(app):
+        from contextlib import nullcontext
+
+        async with lifespan(app) if lifespan else nullcontext():
+            try:
+                yield
+            finally:
+                await shutdown(hub)
+                await hub.close()
+
     live.authenticated = bool(api_key)
     middleware = [Middleware(Admission, live=live)]
     if api_key:
@@ -589,7 +607,7 @@ def application(live, *, lifespan=None, api_key=None):
         )
 
     async def models(_):
-        row = {"id": MODEL, "object": "model", "trio_project": 1, "trio_context": live.context}
+        row = {"id": MODEL, "object": "model", "trio_project": 1, "trio_live": "0.1", "trio_context": live.context}
         if revision := getattr(live, "revision", None):
             row["trio_revision"] = revision
         if backend := getattr(live.worker, "backend", None):
@@ -617,6 +635,8 @@ def application(live, *, lifespan=None, api_key=None):
     return Starlette(
         routes=[
             WebSocketRoute("/v1/duplex", live.duplex),
+            WebSocketRoute("/v1/live", hub.websocket),
+            *rtc_routes(hub),
             Route("/v1/models", models),
             Route("/v1/chat/completions", live.chat, methods=["POST"]),
             Route("/health", health),
@@ -624,7 +644,7 @@ def application(live, *, lifespan=None, api_key=None):
             Route("/metrics/live", stats),
         ],
         middleware=middleware,
-        lifespan=lifespan,
+        lifespan=serving_session,
     )
 
 

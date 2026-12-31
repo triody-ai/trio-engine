@@ -151,10 +151,12 @@ COMPONENTS = (
     Component(
         "mimo",
         "the retained multimodal server and its native executor",
-        modules("mimo", "mimo_live"),
+        modules("mimo", "mimo_live", "mimo_live_input", "live_protocol", "live_media", "live_rtc"),
         ("structures", "engine", "models", "serving"),
         (
             "tests/serving/test_mimo.py",
+            "tests/serving/test_live_protocol.py",
+            "tests/serving/test_live_rtc.py",
             "tests/models/test_mimo_executor.py",
             "tests/models/test_mimo_native.py",
             "tests/models/test_mimo_vision.py",

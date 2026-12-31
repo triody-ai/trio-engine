@@ -1,0 +1,328 @@
+"""Live Session contract at the authenticated ASGI boundary. No model required."""
+
+import asyncio
+import hashlib
+import io
+import json
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from trio_engine.mimo import Live, application
+from trio_engine.models.mimo_input import ANSWER, END, MODEL
+
+URL = "/v1/live"
+OPEN = {"type": "session.open", "version": "0.1", "model": MODEL}
+AUTH = {"Authorization": "Bearer local"}
+
+
+class Worker:
+    def __init__(self):
+        self.stats = {}
+        self.calls = []
+        self.gate = threading.Event()
+        self.owner = None
+        self.mode = "reply"
+
+    async def generate(self, prompt, media, uuids, *, limit, request_id, prefill_only, owner):
+        self.calls.append(("".join(map(chr, prompt)), uuids, owner, limit))
+        self.owner = owner
+        stats = self.stats[request_id] = dict(prompt_tokens=len(prompt), generated_tokens=0, cached_tokens=0)
+        if self.mode == "block":
+            while not self.gate.is_set():
+                await asyncio.sleep(0.001)
+        if prefill_only:
+            return
+        stats.update(generated_tokens=1, finish_reason="stop")
+        if self.mode == "silent":
+            stats.update(first_eos_id=151645)
+            return
+        if self.mode == "empty":
+            stats.update(first_eos_id=5)
+            return
+        yield "hello", 1
+        if self.mode == "cancel":
+            await asyncio.sleep(10)
+        if self.mode == "truncate":
+            stats["finish_reason"] = "length"
+
+    async def release(self, owner):
+        assert owner == self.owner
+        self.owner = None
+
+
+@pytest.fixture
+def client():
+    worker = Worker()
+    tokenizer = SimpleNamespace(encode=lambda s, **kw: SimpleNamespace(ids=list(map(ord, s))))
+    live = Live(worker, tokenizer, 4096, sessions=1)
+    with TestClient(application(live, api_key="local")) as http:
+        http.worker = worker
+        yield http
+    assert live.active == 0
+
+
+def read(ws, kind):
+    event = ws.receive_json()
+    while event["type"] == "flow.update":
+        event = ws.receive_json()
+    assert event["type"] == kind, event
+    return event
+
+
+def start(ws, msg=OPEN):
+    ws.send_json(msg)
+    return read(ws, "session.ready")
+
+
+def item(n, text="request"):
+    return dict(seq=n, role="user", parts=[dict(type="text", text=text)])
+
+
+def commit(n=1, **fields):
+    return dict(
+        {
+            "type": "input.commit",
+            "commit_id": str(n),
+            "window": 1,
+            "through_seq": n,
+            "base_revision": "r0",
+            "items": [item(n)],
+        },
+        **fields,
+    )
+
+
+def resume(ready, cursor=0):
+    return dict(
+        type="session.resume",
+        session_id=ready["session_id"],
+        resume_token=ready["resume_token"],
+        event_id=cursor,
+        commit_ids=["1"],
+    )
+
+
+def test_negotiation_and_auth_before_admission(client):
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect(URL) as ws:
+        ws.receive_json()
+    for fields, code in [({"version": "1"}, "unsupported_session"), ({"required": ["tracks"]}, "missing_capabilities")]:
+        with client.websocket_connect(URL, headers=AUTH) as ws:
+            ws.send_json(dict(OPEN, **fields))
+            assert read(ws, "error")["code"] == code
+
+
+@pytest.mark.parametrize(
+    ("mode", "policy", "outcome"),
+    [
+        ("silent", "auto", "silent"),
+        ("silent", "required", "failed"),
+        ("empty", "auto", "failed"),
+        ("truncate", "auto", "truncated"),
+        ("reply", "required", "completed"),
+    ],
+)
+def test_policy_and_duplicate_replay(client, mode, policy, outcome):
+    client.worker.mode = mode
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        ready = start(ws)
+        msg = commit(policy=policy, max_tokens=1)
+        ws.send_json(msg)
+        trace = [read(ws, k) for k in ("input.accepted", "input.committed", "response.started", "input.applied")]
+        assert trace[-1]["applied_seq"] == 1
+        if mode in ("truncate", "reply"):
+            trace.append(read(ws, "output.delta"))
+        if outcome == "completed":
+            trace.append(read(ws, "output.item_done"))
+        done = read(ws, "response.done")
+        assert done["outcome"] == outcome and done["revision"] == "r2"
+        assert done["usage"]["generated_tokens"] == 1
+        assert (done.get("first_eos_id") == 151645) == (outcome == "silent")
+        assert [e["event_id"] for e in trace + [done]] == list(range(1, len(trace) + 2))
+        ws.send_json(msg)
+        assert read(ws, "response.done") == done
+        ws.send_json(dict(msg, max_tokens=2))
+        assert read(ws, "error")["code"] == "commit_conflict"
+        assert len(client.worker.calls) == 1
+        assert ready["writer_id"] == done["writer_id"]
+
+
+def test_resume_fencing_and_rebuild_without_resident_kv(client):
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        ready = start(ws)
+        ws.send_json(commit())
+        for k in ("input.accepted", "input.committed", "response.started", "input.applied", "output.delta"):
+            cursor = read(ws, k)["event_id"]
+        client.worker.owner = None
+        with client.websocket_connect(URL, headers=AUTH) as other:
+            other.send_json(dict(resume(ready, cursor), resume_token="invalid"))
+            assert read(other, "error")["code"] == "recovery_required"
+        with client.websocket_connect(URL, headers=AUTH) as new:
+            rebound = start(new, resume(ready, cursor))
+            assert rebound["recovery"] == "history"
+            assert rebound["writer_id"] != ready["writer_id"]
+            assert read(new, "output.item_done")["writer_id"] == rebound["writer_id"]
+            done = read(new, "response.done")
+            assert done["event_id"] == cursor + 2
+            new.send_json(commit(2, writer_id=ready["writer_id"]))
+            assert read(new, "error")["code"] == "stale_writer"
+            new.send_json(commit(2, base_revision="r2", policy="none"))
+            for k in ("input.accepted", "input.committed", "input.applied"):
+                read(new, k)
+            assert len(client.worker.calls) == 2
+            text = client.worker.calls[-1][0]
+            assert text.count(ANSWER + "hello" + END) == 1 and not text.endswith(ANSWER)
+            new.send_json({"type": "session.close"})
+            read(new, "session.closed")
+        with client.websocket_connect(URL, headers=AUTH) as gone:
+            gone.send_json(resume(ready))
+            assert read(gone, "error")["code"] == "recovery_required"
+
+
+def test_cancel_after_delta_settles_once(client):
+    client.worker.mode = "cancel"
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws)
+        ws.send_json(commit())
+        for k in ("input.accepted", "input.committed", "response.started", "input.applied", "output.delta"):
+            event = read(ws, k)
+        cancel = dict(type="response.cancel", response_id=event["response_id"])
+        ws.send_json(cancel)
+        done = read(ws, "response.done")
+        assert done["outcome"] == "cancelled" and done["retained_chunks"] == 1
+        ws.send_json(cancel)
+        assert read(ws, "response.done") == done
+        ws.send_json(commit(2, policy="none", base_revision=done["revision"]))
+        for k in ("input.accepted", "input.committed", "input.applied"):
+            read(ws, k)
+        assert ANSWER + "hello" + END in client.worker.calls[-1][0]
+
+
+def test_append_holes_versions_and_empty_decision(client):
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws)
+        ws.send_json(dict(type="input.append", items=[item(2)]))
+        assert read(ws, "input.accepted")["accepted_seq"] == 0
+        ws.send_json(commit(2, items=[]))
+        assert read(ws, "error")["expected_seq"] == 1
+        for key, fields, code in [
+            ("a", {"base_revision": "r3"}, "revision_conflict"),
+            ("b", {"window": 2}, "stale_window"),
+            ("c", {"items": [dict(item(1), role="assistant")]}, "invalid_role"),
+            ("d", {"policy": "none", "trigger": "now"}, "invalid_policy"),
+            ("e", {"items": [item(2, "different")], "through_seq": 2}, "sequence_conflict"),
+        ]:
+            ws.send_json(commit(commit_id=key, **fields))
+            assert read(ws, "error")["code"] == code
+        ws.send_json(commit(2, items=[item(1)], policy="none", commit_id="prefill"))
+        for k in ("input.accepted", "input.committed", "input.applied"):
+            assert read(ws, k)["accepted_seq"] == 2
+        ws.send_json(commit(2, base_revision="r1", items=[], policy="required", commit_id="decision"))
+        for k in (
+            "input.committed",
+            "response.started",
+            "input.applied",
+            "output.delta",
+            "output.item_done",
+            "response.done",
+        ):
+            read(ws, k)
+        assert client.worker.calls[-1][0] == client.worker.calls[0][0] + ANSWER
+
+
+def test_pending_capacity_deadlines_and_dependency_failure(client):
+    client.worker.mode = "block"
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws)
+        ws.send_json(commit(policy="none"))
+        read(ws, "input.accepted")
+        for n in range(2, 10):
+            msg = commit(n, policy="none", after_commit_id=str(n - 1), max_queue_ms=10)
+            del msg["base_revision"]
+            ws.send_json(msg)
+        assert read(ws, "error")["code"] == "backpressure"
+        time.sleep(0.025)
+        client.worker.gate.set()
+        read(ws, "input.committed")
+        read(ws, "input.applied")
+        read(ws, "input.accepted")
+        assert read(ws, "error")["code"] == "deadline_exceeded"
+        for _ in range(3, 9):
+            assert read(ws, "error")["code"] == "dependency_failed"
+        assert len(client.worker.calls) == 1
+
+
+def packet(raw, offset=0, end=None, key="a", digest=None):
+    head = json.dumps(
+        dict(
+            type="media.put",
+            offset=offset,
+            total_bytes=len(raw),
+            mime_type="image/png",
+            window=1,
+            media_id=key,
+            sha256=digest or hashlib.sha256(raw).hexdigest(),
+        )
+    ).encode()
+    return len(head).to_bytes(4, "big") + head + raw[offset:end]
+
+
+def test_media_gap_repair_conflicts_rotation_and_isolation(client):
+    stream = io.BytesIO()
+    Image.new("RGB", (96, 96), "blue").save(stream, format="PNG")
+    raw = stream.getvalue()
+    visual = dict(item(1), parts=[dict(type="image", media_id="a")])
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        ready = start(ws)
+        ws.send_bytes(packet(raw, digest="0" * 64))
+        assert read(ws, "error")["code"] == "digest_mismatch"
+        ws.send_bytes(packet(raw, 3))
+        ws.send_bytes(packet(raw, 3))
+        ws.send_bytes(packet(raw, 2))
+        assert read(ws, "error")["code"] == "media_conflict"
+        msg = commit(items=[visual], policy="none", max_queue_ms=500)
+        ws.send_json(msg)
+        read(ws, "input.accepted")
+        assert read(ws, "media.missing")["ranges"] == {"a": [[0, 3]]}
+        assert not client.worker.calls
+        ws.send_json(msg)
+        read(ws, "input.accepted")
+        time.sleep(0.01)
+        ws.send_bytes(packet(raw, 0, 3))
+        read(ws, "media.ready")
+        read(ws, "input.committed")
+        read(ws, "input.applied")
+        rotate = dict(
+            type="window.rotate",
+            window=2,
+            commit_id="rot",
+            base_revision="r1",
+            items=[visual],
+            through_seq=1,
+            media_ids=["a"],
+        )
+        ws.send_json(dict(rotate, commit_id="large", instructions="x" * 5000))
+        err = read(ws, "error")
+        assert err["revision"] == "r1" and err["code"] == "context_exhausted"
+        ws.send_json(rotate)
+        switched = read(ws, "window.ready")
+        assert switched["window"] == 2
+        assert client.worker.calls[-1][1] == client.worker.calls[0][1]
+        ws.send_json(commit(2, base_revision="r2"))
+        assert read(ws, "error")["code"] == "stale_window"
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws, dict(resume(ready, switched["event_id"] - 1), commit_ids=["rot"]))
+        assert read(ws, "window.ready")["revision"] == "r2"
+        ws.send_json(rotate)
+        assert read(ws, "window.ready")["event_id"] == switched["event_id"]
+        assert len(client.worker.calls) == 2
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws)
+        ws.send_json(commit(items=[visual]))
+        read(ws, "input.accepted")
+        assert read(ws, "media.missing")["media_ids"] == ["a"]
