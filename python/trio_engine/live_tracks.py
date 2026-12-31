@@ -96,15 +96,7 @@ class Tracks:
             self.changed.clear()
             await self.changed.wait()
 
-    async def bind(self, packet, send):
-        if self.window is None or not isinstance(packet, str) or len(packet) > 4096:
-            return False
-        try:
-            msg = json.loads(packet)
-        except (ValueError, RecursionError):
-            return False
-        if not isinstance(msg, dict) or msg.get("type") != "track.bind":
-            return False
+    async def bind(self, msg, send):
         kind = msg.get("kind")
         timestamp = msg.get("rtp_timestamp")
         samples = msg.get("samples") if kind == "audio" else 960
@@ -125,7 +117,7 @@ class Tracks:
             await send(
                 dict(type="error", code="invalid_track_binding", message="invalid track binding", retryable=False)
             )
-            return True
+            return
         try:
             frames = await asyncio.wait_for(self.select(kind, timestamp, samples), 0.3)
             mime, data = await asyncio.to_thread(_encode, kind, frames)
@@ -142,4 +134,3 @@ class Tracks:
             )
         else:
             self.blocks = _pack(msg, mime, data)
-        return True

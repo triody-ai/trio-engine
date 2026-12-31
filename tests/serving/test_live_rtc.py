@@ -208,3 +208,44 @@ def test_cancel_during_missing_track(monkeypatch):
 
     asyncio.run(asyncio.wait_for(exercise(run, client, tracks=[rtc.VideoStreamTrack()]), 10))
     assert received == [cancel, commit, rotate]
+
+
+@pytest.mark.parametrize("limit", ["packets", "bytes"])
+def test_pending_track_honors_backpressure(monkeypatch, limit):
+    from trio_engine import live_rtc
+    from trio_engine.live_tracks import Tracks
+
+    monkeypatch.delenv("TRIO_LIVE_ICE_SERVERS", raising=False)
+    if limit == "packets":
+        monkeypatch.setattr(live_rtc, "MAX_PACKETS", 3)
+    else:
+        monkeypatch.setattr(live_rtc, "MAX_EVENT", 256)
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    received = []
+
+    async def select(*args):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(Tracks, "select", select)
+
+    async def run(receive, send):
+        await send({"type": "session.ready", "window": 1})
+        received.append(await receive())
+
+    async def client(control, media, replies, closed):
+        await replies.get()
+        bind = dict(type="track.bind", kind="video", media_id="absent", window=1, rtp_timestamp=17)
+        control.send(json.dumps(bind))
+        await started.wait()
+        for _ in range(4):
+            control.send(json.dumps({**bind, "media_id": "x" * 50}))
+        await closed.wait()
+        await finished.wait()
+
+    asyncio.run(asyncio.wait_for(exercise(run, client, tracks=[rtc.VideoStreamTrack()]), 10))
+    assert received == [None]
