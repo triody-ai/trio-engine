@@ -23,20 +23,32 @@ from websockets.sync.client import connect
 
 headers = {"Authorization": "Bearer " + os.environ["TRIO_API_KEY"]}
 with connect("ws://127.0.0.1:8000/v1/live", additional_headers=headers) as ws:
+
     def send(kind, **fields):
         ws.send(json.dumps(dict(type=kind, **fields)))
 
-    send("session.open", version="0.1", model="XiaomiMiMo/MiMo-V2.6-Flash-RL",
-         instructions="Respond concisely.", policy="required", max_tokens=128,
-         required=["text", "resume", "window", "flow"])
+    send(
+        "session.open",
+        version="0.1",
+        model="XiaomiMiMo/MiMo-V2.6-Flash-RL",
+        instructions="Respond concisely.",
+        policy="required",
+        max_tokens=128,
+        required=["text", "resume", "window", "flow"],
+    )
     ready = json.loads(ws.recv())
     if ready["type"] != "session.ready":
         raise RuntimeError(ready["code"])
     revision = ready["revision"]
     for seq, text in enumerate(["Remember the word copper.", "What was the word?"], 1):
-        send("input.commit", commit_id=f"c{seq}", window=ready["window"],
-             base_revision=revision, through_seq=seq,
-             items=[dict(seq=seq, role="user", parts=[dict(type="text", text=text)])])
+        send(
+            "input.commit",
+            commit_id=f"c{seq}",
+            window=ready["window"],
+            base_revision=revision,
+            through_seq=seq,
+            items=[dict(seq=seq, role="user", parts=[dict(type="text", text=text)])],
+        )
         while True:
             event = json.loads(ws.recv())
             if event["type"] == "error":
@@ -109,13 +121,22 @@ raw bytes. Repeat all metadata for each chunk. Offsets count bytes.
 ```python
 import hashlib
 
+
 def upload(ws, data, media_id, window, mime):
     digest = hashlib.sha256(data).hexdigest()
     for offset in range(0, len(data), 65536):
-        header = json.dumps(dict(type="media.put", media_id=media_id, window=window,
-                                 mime_type=mime, offset=offset, total_bytes=len(data),
-                                 sha256=digest)).encode()
-        ws.send(len(header).to_bytes(4, "big") + header + data[offset:offset + 65536])
+        header = json.dumps(
+            dict(
+                type="media.put",
+                media_id=media_id,
+                window=window,
+                mime_type=mime,
+                offset=offset,
+                total_bytes=len(data),
+                sha256=digest,
+            )
+        ).encode()
+        ws.send(len(header).to_bytes(4, "big") + header + data[offset : offset + 65536])
 ```
 
 Reference the ID as `{"type":"image","media_id":"f1"}` or
@@ -181,7 +202,7 @@ inside encoder calls on the host, which may overlap device execution.
 Worker timings include queue, prefill, first sample, decode and elapsed time.
 Do not add overlapping durations.
 
-Run the [closed-loop comparison](../../bench/live_session/README.md) and
-the [independent text peer](../../bench/live_session/INTEROP.md) locally.
+Run the [closed-loop comparison](https://github.com/triody-ai/trio-engine/blob/mimo-flash-duplex/bench/live_session/README.md) and
+the [independent text peer](https://github.com/triody-ai/trio-engine/blob/mimo-flash-duplex/bench/live_session/INTEROP.md) locally.
 Scripted behavior and tiny CPU weights test the contract. Production model
 quality, GPU latency and public-network transport need separate measurements.
