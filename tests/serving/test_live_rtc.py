@@ -109,7 +109,8 @@ def test_live_channel_rejects_invalid_frames(monkeypatch, fault):
     assert all(item is None for item in received)
 
 
-def test_selected_tracks(monkeypatch):
+@pytest.mark.parametrize("window", [1, 3], ids=["open", "resume_with_replay"])
+def test_selected_tracks(monkeypatch, window):
     import io
     import wave
 
@@ -136,13 +137,15 @@ def test_selected_tracks(monkeypatch):
     monkeypatch.setattr(rtc.RTCPeerConnection, "addTransceiver", add)
 
     async def run(receive, send):
-        await send({"type": "session.ready", "window": 1})
+        await send({"type": "session.ready", "window": window})
+        if window == 3:
+            await send({"type": "window.ready", "window": 2})
         for kind in ("video", "audio"):
             raw = await receive()
             n = int.from_bytes(raw[:4], "big")
             header = json.loads(raw[4 : 4 + n])
             data = raw[4 + n :]
-            assert header["type"] == "media.put"
+            assert header["type"] == "media.put" and header["window"] == window
             assert header["media_id"] == kind and header["total_bytes"] == len(data)
             if kind == "video":
                 assert data.startswith(b"\x89PNG")
@@ -154,6 +157,8 @@ def test_selected_tracks(monkeypatch):
 
     async def client(control, media, replies, closed):
         assert json.loads(await replies.get())["type"] == "session.ready"
+        if window == 3:
+            assert json.loads(await replies.get()) == {"type": "window.ready", "window": 2}
         for kind in ("video", "audio"):
             while ssrc[kind] not in timestamps:
                 await asyncio.sleep(0.005)
@@ -161,7 +166,7 @@ def test_selected_tracks(monkeypatch):
                 type="track.bind",
                 kind=kind,
                 media_id=kind,
-                window=1,
+                window=window,
                 rtp_timestamp=timestamps[ssrc[kind]],
                 samples=1920,
             )

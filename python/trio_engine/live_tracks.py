@@ -82,7 +82,9 @@ class Tracks:
             pass
 
     def activate(self, window):
-        if self.window is not None and self.window != window:
+        if self.window is not None:
+            if window <= self.window:
+                return
             for ring in self.rings.values():
                 ring.clear()
         self.window = window
