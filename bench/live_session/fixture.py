@@ -11,12 +11,12 @@ import numpy as np
 import uvicorn
 
 from trio_engine.mimo import Live, application
-from trio_engine.models.mimo_input import ANSWER, AUDIO, IM_END_ID, IMAGE
+from trio_engine.models.mimo_input import AUDIO, IM_END_ID, IMAGE
 
 
 def decide(prompt, media):
     # A receipt without fresh pixels never authorizes clicking the last image again.
-    turn = prompt.removesuffix(ANSWER).rsplit(ANSWER, 1)[-1]
+    turn = prompt.rsplit("<|im_start|>user\n", 1)[-1]
     if "你好" in turn or (AUDIO in turn and any(samples.any() for samples, _ in media["audio"][-turn.count(AUDIO) :])):
         return "text1 white 12 42,60:你好"
     if IMAGE in turn:
