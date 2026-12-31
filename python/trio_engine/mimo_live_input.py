@@ -216,7 +216,8 @@ class LivePrompt:
         if generate:
             chunks.append(ANSWER)
         text = "".join(chunks)
-        if speech is not None and (history or not speech.windows):
+        # With no new input, complete() decides whether the response breaks continuity.
+        if speech is not None and (history or (items and not speech.windows)):
             speech.tail = ()
         return self._extend(text, self._ids(text), attachments, objects, speech)
 
