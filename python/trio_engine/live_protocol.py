@@ -28,7 +28,7 @@ from .live_media import (
     items_by_seq,
     parse,
 )
-from .mimo_live_input import LivePrompt
+from .mimo_live_input import LivePrompt, Speech
 from .models.mimo_input import MODEL
 
 log = logging.getLogger(__name__)
@@ -91,7 +91,11 @@ class Session:
         required = msg.get("required", [])
         if not isinstance(required, list) or not all(isinstance(x, str) for x in required):
             raise Fault("invalid_capabilities")
-        if missing := set(required).difference(CAPS):
+        optional = msg.get("optional", [])
+        if not isinstance(optional, list) or not all(isinstance(x, str) for x in optional):
+            raise Fault("invalid_capabilities")
+        self.capabilities = CAPS + (("audio_lookback",) if "audio_lookback" in required + optional else ())
+        if missing := set(required).difference(self.capabilities):
             raise Fault("missing_capabilities", missing=sorted(missing))
         self.id, self.token = secrets.token_hex(16), secrets.token_hex(32)
         self.owner = ("live", self.id)
@@ -104,7 +108,7 @@ class Session:
         self.instructions = msg.get("instructions", "")
         if not isinstance(self.instructions, str):
             raise Fault("invalid_instructions")
-        self.history = LivePrompt(self.live.tokenizer, self.instructions)
+        self.history = self.new_prompt(self.instructions)
         self.used = self.live.count(self.history.prompt)
         if self.used >= self.live.context:
             raise Fault("context_exhausted")
@@ -120,6 +124,10 @@ class Session:
         self.pending = deque()
         self.task = self.generation = None
         self.current = None
+
+    def new_prompt(self, instructions):
+        speech = Speech() if "audio_lookback" in self.capabilities else None
+        return LivePrompt(self.live.tokenizer, instructions, speech=speech)
 
     @property
     def revision(self):
@@ -192,7 +200,7 @@ class Session:
                 max_objects=1024,
                 max_events=REPLAY,
             ),
-            capabilities=CAPS,
+            capabilities=self.capabilities,
             resume_token=self.token,
             resume_ttl_ms=TTL * 1000,
             pending_commit_ids=[job.key for job, _ in self.pending],
@@ -375,7 +383,7 @@ class Session:
             instructions = msg.get("instructions", self.instructions)
             if not isinstance(instructions, str):
                 raise Fault("invalid_instructions")
-            base = LivePrompt(self.live.tokenizer, instructions)
+            base = self.new_prompt(instructions)
             items = [selected[i] for i in range(1, through + 1)]
         else:
             if (
@@ -411,6 +419,7 @@ class Session:
             prompt_tokens=positions,
             queue_ms=round(1000 * (prepare - start), 3),
             input_prepare_ms=round(1000 * (time.monotonic() - prepare), 3),
+            **(history.speech.usage() if history.speech is not None else {}),
         )
         try:
             if not generate:
@@ -530,7 +539,7 @@ class Session:
             if outcome in ("cancelled", "failed"):
                 stats.pop("generated_token_ids", None)
             try:
-                self.history = history.complete("".join(chunks), stats)
+                self.history = history.complete("".join(chunks), stats, silent=outcome == "silent")
             except (ValueError, OverflowError):
                 # The response may have crossed a template bound. Preserve the
                 # visible prefix in replay and require an explicit snapshot.

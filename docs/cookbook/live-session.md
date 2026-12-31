@@ -246,3 +246,19 @@ grant from replayed audio. Reference at most 32 contiguous slices in
 order. The combined span with a prefix may not exceed one second. Longer
 new speech stays intact without a prefix. Do not borrow across a Window
 boundary or after an action.
+
+Use the same nonempty `source` and `audio_lane` strings for every eligible
+clip, including the first clip. Include the sample rate, channel count,
+start and end. Only the first scoped clip in a commit may reference a
+prefix. Each reference names the original upload and its absolute range,
+never a previously assembled waveform. Only the oldest slice can be
+trimmed. A visible response, cancellation, failed generation, tool receipt
+or rotation ends continuity. A silent response or `none` prefill keeps it.
+An invalid reference fails before the history advances.
+
+For these clips, `usage.audio_windows` reports the actual ranges in order.
+`audio_new_samples` and `audio_lookback_samples` count the fresh and borrowed
+samples separately. `audio_positions` counts model positions for the whole
+assembled waveform, excluding template markers. The source upload and
+old KV stay unchanged. The joined waveform still costs acoustic encoding
+and new model positions.
