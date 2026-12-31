@@ -13,16 +13,17 @@ from __future__ import annotations
 import contextlib
 import gc
 import logging
+import operator
 import queue
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import torch
 
-from ._core import PyScheduler, Refused
+from ._core import PyScheduler, Refused, _scan_token_ids
 from .arena import Arena, arena_bytes
 from .events import GOES_ON
 from .journal import Journal
@@ -53,6 +54,11 @@ class Clock:
 
     def ns(self) -> tuple[int | None, float, int]:
         return None if self.start is None else int(self.start * 1e9), float(self.rate), int(self.lead * 1e9)
+
+
+def scan_token_ids(ids: list[int], vocab: int, markers: Iterable[int], max_hits: int) -> list[tuple[int, int]] | None:
+    """Return (position, token) for each marker in a validated list, or None to use the caller's general path."""
+    return _scan_token_ids(ids, vocab, list(markers), max_hits)
 
 
 def chunk_for(steppers: list[Stepper], minimum: int = 2 << 20) -> int:
@@ -404,6 +410,66 @@ class Engine:
         the engine is broken.  None: as many as come."""
         with self.lock:
             return 0 if self.broken else self.core.room()
+
+    def start_live(
+        self,
+        session: int,
+        tokens: list[int],
+        media: list,
+        condition: list[int] | None = None,
+        *,
+        limit: int,
+        prefix: int,
+        prefill_only: bool = False,
+        request_max_new: int | None = None,
+    ) -> int:
+        """First injection on a decoder supporting step.restore. Return reused positions.
+
+        The optional reply budget works as in `inject`.
+        Only mark a public text prefix. The scheduler compares every token,
+        rounds down to whole KV pages and keeps logits on the private suffix.
+        """
+        # cache_prefix takes a Rust usize. Convert before inject can enqueue any input.
+        prefix = operator.index(prefix)
+        if not 0 <= prefix <= 2 * sys.maxsize + 1:
+            raise OverflowError("live prefix does not fit usize")
+        with self.wake:
+            self.core.inject(session, "media", tokens, media, limit, prefill_only, condition, request_max_new)
+            reused = self.core.cache_prefix(session, prefix)
+            self.wake.notify()
+            return reused
+
+    def inject(
+        self,
+        session: int,
+        tokens: list[int],
+        media: list,
+        condition: list[int] | None = None,
+        *,
+        limit: int,
+        prefill_only: bool = False,
+        request_max_new: int | None = None,
+    ) -> int:
+        """Extend an open encoder-decoder session at the next sample boundary.
+
+        Start with an empty prompt and an open media stream. Each -1 consumes
+        one encoded media position. Optional condition tokens are appended atomically
+        to a decoder row. The result is the first output position
+        that can use the new input. A step in flight finishes on the old input.
+        By default the context reserves every remaining output allowed by
+        the session's `max_new`. Set `request_max_new` on each injection to
+        reserve only this reply, including EOS. It pauses at this many new
+        outputs or an earlier stop token. Use zero for a prefill-only input.
+        The cumulative session cap still applies. An allowance that exceeds
+        it or the context is rejected before queuing any part of the input.
+        With prefill_only, read without sampling, even after decoding began. An
+        empty prefill on a live session pauses at the returned position.
+        A later nonempty fragment resumes on the saved KV and recurrent state.
+        """
+        with self.wake:
+            first = self.core.inject(session, "media", tokens, media, limit, prefill_only, condition, request_max_new)
+            self.wake.notify()
+            return first
 
     def append(self, session: int, stream: str, elements: list) -> tuple[float, int] | None:
         """More of a stream the client gives (one `open` was given nothing on): its elements,

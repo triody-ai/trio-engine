@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+The first [Live session](docs/cookbook/live-session.md) desktop trial ran on
+[native MiMo](docs/cookbook/mimo-flash.md) at `e6a64c8`. This baseline covers
+incremental audio and screen input over WSS. Public WebRTC remains unverified.
+
 Serve Haru-4B on a single GPU with `python -m trio_engine.haru` and compare paced calls with vLLM-Omni.
 
 AmphionLive 1.0 9B accepts instructions, reference voices, typed turns,
@@ -17,6 +21,10 @@ Qwen models share image preprocessing, page layout and grid positions.
 
 Use `--pipeline qwen3-thinker` with Qwen3-Omni Instruct to read images
 and audio clips and stream text without loading the speech generator.
+
+The Nemotron duplex socket can retain one sequence through pauses and
+interruptions. New speech segments and screen images can be prefetched
+while the decoder is quiet. See the [wire and limits](docs/cookbook/nemotron.md#keep-the-sequence-between-utterances).
 
 ## 0.10.0: cesium is now trio
 

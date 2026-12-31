@@ -168,10 +168,24 @@ COMPONENTS = (
         ("tests/bench/",),
     ),
     Component(
+        "mimo",
+        "the retained multimodal server and its native executor",
+        modules("mimo", "mimo_live", "mimo_live_input", "live_protocol", "live_media", "live_rtc", "live_tracks"),
+        ("structures", "engine", "models", "serving"),
+        (
+            "tests/serving/test_mimo.py",
+            "tests/serving/test_live_protocol.py",
+            "tests/serving/test_live_rtc.py",
+            "tests/models/test_mimo_executor.py",
+            "tests/models/test_mimo_native.py",
+            "tests/models/test_mimo_vision.py",
+        ),
+    ),
+    Component(
         "cli",
         "the command line",
         modules("cli"),
-        ("structures", "models", "engine", "catalog", "serving", "bench"),
+        ("structures", "models", "engine", "catalog", "serving", "bench", "mimo"),
         ("tests/serving/test_catalog.py",),
     ),
     Component(

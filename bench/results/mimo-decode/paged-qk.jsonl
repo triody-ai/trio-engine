@@ -1,0 +1,94 @@
+{"q1_proj": 16385, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 16387, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 21557, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 28933, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32487, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32489, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32490, "stress": false, "results": {"None": {"neq": 0, "ms": [0.3439, 0.0853, 0.071, 0.0638, 0.0677]}, "project": {"neq": 0, "ms": [0.0856, 0.0509, 0.0526, 0.0455, 0.0478]}}}
+{"q1_proj": 32499, "stress": false, "results": {"None": {"neq": 0, "ms": [0.0926, 0.1042, 0.4882, 0.0855, 0.0899]}, "project": {"neq": 0, "ms": [0.0457, 0.0406, 0.0489, 0.0409, 0.0418]}}}
+{"q1_proj": 32765, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32766, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32767, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32769, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 65533, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 65534, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 65535, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 65537, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 65538, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 97619, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 163838, "stress": false, "results": {"None": {"neq": 0, "ms": [0.268, 0.2642, 0.4535, 0.2668, 0.264]}, "project": {"neq": 0, "ms": [0.1324, 0.1286, 0.1434, 0.1262, 0.1264]}}}
+{"q1_proj": 163841, "stress": false, "results": {"None": {"neq": 0, "ms": [0.3472, 0.3436, 0.5137, 0.3434, 0.3427]}, "project": {"neq": 0, "ms": [0.1299, 0.1267, 0.1341, 0.128, 0.1288]}}}
+{"q1_proj": 230926, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 334459, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 471850, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 471854, "stress": false, "results": {"None": {"neq": 0, "ms": [0.715, 0.7133, 1.0066, 0.7141, 0.7134]}, "project": {"neq": 0, "ms": [0.3243, 0.3125, 0.3241, 0.3139, 0.3171]}}}
+{"q1_proj": 471859, "stress": false, "results": {"None": {"neq": 0, "ms": [0.95, 0.9455, 1.2538, 0.9483, 0.9486]}, "project": {"neq": 0, "ms": [0.3179, 0.3141, 0.3231, 0.314, 0.3168]}}}
+{"q1_proj": 524282, "stress": false, "results": {"None": {"neq": 0, "ms": [0.7925, 0.7885, 1.0819, 0.7911, 0.7897]}, "project": {"neq": 0, "ms": [0.3495, 0.3446, 0.3562, 0.3447, 0.3481]}}}
+{"q1_proj": 524284, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 524286, "stress": false, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 524287, "stress": false, "results": {"None": {"neq": 0, "ms": [1.0478, 1.0428, 1.6191, 1.0446, 1.0433]}, "project": {"neq": 0, "ms": [0.3533, 0.3489, 0.3556, 0.3464, 0.3513]}}}
+{"q1_proj": 16385, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 16387, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 21557, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 28933, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32487, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32489, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32490, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32499, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32765, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32766, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32767, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 32769, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 65533, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 65534, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 65535, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 65537, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 65538, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 97619, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 163838, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 163841, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 230926, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 334459, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 471850, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 471854, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 471859, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 524282, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 524284, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 524286, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"q1_proj": 524287, "stress": true, "results": {"None": {"neq": 0, "ms": []}, "project": {"neq": 0, "ms": []}}}
+{"end": 32499, "rep": 0, "variant": "baseline", "q512": 108.61041200000088, "q160": 72.2716400000003, "decode": 166.96223599999985, "total": 347.84428800000103, "peak": 187949451264, "greedy": [22545, 15167, 24008, 25296, 54017, 88259, 135097, 122822, 45969, 26443, 23416, 16617], "calls": {"norm": 18, "odd_pre": 18, "direct": 94, "even_pv": 36, "graph": 470, "odd_pv": 45}}
+{"end": 32499, "rep": 0, "variant": "candidate", "q512": 108.25210499999827, "q160": 72.08391200000008, "decode": 163.78166500000194, "total": 344.1176820000003, "peak": 187956774912, "greedy": [22545, 15167, 24008, 25296, 54017, 88259, 135097, 122822, 45969, 26443, 23416, 16617], "calls": {"norm": 18, "odd_pre": 18, "direct": 94, "project_q1": 81, "even_pv": 36, "graph": 470, "odd_pv": 45}}
+{"end": 32499, "rep": 0, "comparison": "candidate", "neq": 0, "logits": 1830912, "greedy_matches": 12}
+{"end": 32499, "rep": 1, "variant": "candidate", "q512": 108.3502739999993, "q160": 72.00218299999861, "decode": 163.36654000000192, "total": 343.71899699999983, "peak": 187949451264, "greedy": [22545, 15167, 24008, 25296, 54017, 88259, 135097, 122822, 45969, 26443, 23416, 16617], "calls": {"norm": 18, "odd_pre": 18, "direct": 94, "project_q1": 81, "even_pv": 36, "graph": 470, "odd_pv": 45}}
+{"end": 32499, "rep": 1, "variant": "baseline", "q512": 108.29493499999998, "q160": 71.98200299999868, "decode": 167.06282499999855, "total": 347.3397629999972, "peak": 187956774912, "greedy": [22545, 15167, 24008, 25296, 54017, 88259, 135097, 122822, 45969, 26443, 23416, 16617], "calls": {"norm": 18, "odd_pre": 18, "direct": 94, "even_pv": 36, "graph": 470, "odd_pv": 45}}
+{"end": 32499, "rep": 1, "comparison": "candidate", "neq": 0, "logits": 1830912, "greedy_matches": 12}
+{"end": 32499, "rep": 2, "variant": "baseline", "q512": 108.40226499999872, "q160": 71.88678400000015, "decode": 166.915987000003, "total": 347.2050360000019, "peak": 187949451264, "greedy": [22545, 15167, 24008, 25296, 54017, 88259, 135097, 122822, 45969, 26443, 23416, 16617], "calls": {"norm": 18, "odd_pre": 18, "direct": 94, "even_pv": 36, "graph": 470, "odd_pv": 45}}
+{"end": 32499, "rep": 2, "variant": "candidate", "q512": 108.35515499999815, "q160": 72.04781200000099, "decode": 163.41502099999872, "total": 343.81798799999785, "peak": 187956774912, "greedy": [22545, 15167, 24008, 25296, 54017, 88259, 135097, 122822, 45969, 26443, 23416, 16617], "calls": {"norm": 18, "odd_pre": 18, "direct": 94, "project_q1": 81, "even_pv": 36, "graph": 470, "odd_pv": 45}}
+{"end": 32499, "rep": 2, "comparison": "candidate", "neq": 0, "logits": 1830912, "greedy_matches": 12}
+{"end": 163840, "rep": 0, "variant": "baseline", "q512": 201.1098159999989, "q160": 108.63366999999971, "decode": 215.4792450000009, "total": 525.2227309999995, "peak": 197076064768, "greedy": [69747, 15167, 86837, 95679, 96552, 54017, 32615, 75106, 25296, 116912, 112707, 28489], "calls": {"norm": 18, "gap_pre": 18, "direct": 94, "odd_pv": 45, "graph": 470, "even_pv": 27}}
+{"end": 163840, "rep": 0, "variant": "candidate", "q512": 200.98247700000016, "q160": 108.43529199999935, "decode": 200.8089179999999, "total": 510.2266869999994, "peak": 197083388416, "greedy": [69747, 15167, 86837, 95679, 96552, 54017, 32615, 75106, 25296, 116912, 112707, 28489], "calls": {"norm": 18, "gap_pre": 18, "direct": 94, "project_q1": 72, "odd_pv": 45, "graph": 470, "even_pv": 27}}
+{"end": 163840, "rep": 0, "comparison": "candidate", "neq": 0, "logits": 1830912, "greedy_matches": 12}
+{"end": 163840, "rep": 1, "variant": "candidate", "q512": 200.90843599999886, "q160": 108.39379300000115, "decode": 200.86753700000065, "total": 510.16976600000066, "peak": 197076064768, "greedy": [69747, 15167, 86837, 95679, 96552, 54017, 32615, 75106, 25296, 116912, 112707, 28489], "calls": {"norm": 18, "gap_pre": 18, "direct": 94, "project_q1": 72, "odd_pv": 45, "graph": 470, "even_pv": 27}}
+{"end": 163840, "rep": 1, "variant": "baseline", "q512": 201.0933950000009, "q160": 108.48915199999709, "decode": 215.34042500000083, "total": 524.9229719999988, "peak": 197083388416, "greedy": [69747, 15167, 86837, 95679, 96552, 54017, 32615, 75106, 25296, 116912, 112707, 28489], "calls": {"norm": 18, "gap_pre": 18, "direct": 94, "odd_pv": 45, "graph": 470, "even_pv": 27}}
+{"end": 163840, "rep": 1, "comparison": "candidate", "neq": 0, "logits": 1830912, "greedy_matches": 12}
+{"end": 163840, "rep": 2, "variant": "baseline", "q512": 200.96024700000115, "q160": 108.40105299999792, "decode": 215.30470600000132, "total": 524.6660060000004, "peak": 197076064768, "greedy": [69747, 15167, 86837, 95679, 96552, 54017, 32615, 75106, 25296, 116912, 112707, 28489], "calls": {"norm": 18, "gap_pre": 18, "direct": 94, "odd_pv": 45, "graph": 470, "even_pv": 27}}
+{"end": 163840, "rep": 2, "variant": "candidate", "q512": 201.12614299999976, "q160": 108.41116199999945, "decode": 200.79955499999966, "total": 510.33685999999886, "peak": 197083388416, "greedy": [69747, 15167, 86837, 95679, 96552, 54017, 32615, 75106, 25296, 116912, 112707, 28489], "calls": {"norm": 18, "gap_pre": 18, "direct": 94, "project_q1": 72, "odd_pv": 45, "graph": 470, "even_pv": 27}}
+{"end": 163840, "rep": 2, "comparison": "candidate", "neq": 0, "logits": 1830912, "greedy_matches": 12}
+{"end": 471859, "rep": 0, "variant": "baseline", "q512": 586.6820920000002, "q160": 299.74033199999894, "decode": 348.52288700000145, "total": 1234.9453110000006, "peak": 219450020864, "greedy": [13599, 36507, 86837, 25296, 96552, 96552, 79498, 75106, 25296, 26443, 39644, 150935], "calls": {"norm": 18, "odd_pre": 18, "direct": 94, "even_pv": 36, "graph": 470, "odd_pv": 45}}
+{"end": 471859, "rep": 0, "variant": "candidate", "q512": 585.7246889999992, "q160": 299.76377199999854, "decode": 301.5611660000026, "total": 1187.0496270000003, "peak": 219457587200, "greedy": [13599, 36507, 86837, 25296, 96552, 96552, 79498, 75106, 25296, 26443, 39644, 150935], "calls": {"norm": 18, "odd_pre": 18, "direct": 94, "project_q1": 81, "even_pv": 36, "graph": 470, "odd_pv": 45}}
+{"end": 471859, "rep": 0, "comparison": "candidate", "neq": 0, "logits": 1830912, "greedy_matches": 12}
+{"end": 471859, "rep": 1, "variant": "candidate", "q512": 586.6909639999989, "q160": 300.0361280000021, "decode": 301.64288599999986, "total": 1188.3699780000009, "peak": 219450020864, "greedy": [13599, 36507, 86837, 25296, 96552, 96552, 79498, 75106, 25296, 26443, 39644, 150935], "calls": {"norm": 18, "odd_pre": 18, "direct": 94, "project_q1": 81, "even_pv": 36, "graph": 470, "odd_pv": 45}}
+{"end": 471859, "rep": 1, "variant": "baseline", "q512": 586.6846430000016, "q160": 299.47243899999876, "decode": 348.04381600000056, "total": 1234.200898000001, "peak": 219458007552, "greedy": [13599, 36507, 86837, 25296, 96552, 96552, 79498, 75106, 25296, 26443, 39644, 150935], "calls": {"norm": 18, "odd_pre": 18, "direct": 94, "even_pv": 36, "graph": 470, "odd_pv": 45}}
+{"end": 471859, "rep": 1, "comparison": "candidate", "neq": 0, "logits": 1830912, "greedy_matches": 12}
+{"end": 471859, "rep": 2, "variant": "baseline", "q512": 586.2732070000014, "q160": 299.5548869999993, "decode": 348.90099300000077, "total": 1234.7290870000015, "peak": 219450020864, "greedy": [13599, 36507, 86837, 25296, 96552, 96552, 79498, 75106, 25296, 26443, 39644, 150935], "calls": {"norm": 18, "odd_pre": 18, "direct": 94, "even_pv": 36, "graph": 470, "odd_pv": 45}}
+{"end": 471859, "rep": 2, "variant": "candidate", "q512": 586.0384419999996, "q160": 300.137142000004, "decode": 301.8642699999958, "total": 1188.0398539999994, "peak": 219457587200, "greedy": [13599, 36507, 86837, 25296, 96552, 96552, 79498, 75106, 25296, 26443, 39644, 150935], "calls": {"norm": 18, "odd_pre": 18, "direct": 94, "project_q1": 81, "even_pv": 36, "graph": 470, "odd_pv": 45}}
+{"end": 471859, "rep": 2, "comparison": "candidate", "neq": 0, "logits": 1830912, "greedy_matches": 12}
+{"end": 524288, "rep": 0, "variant": "baseline", "q512": 503.2821009999964, "q160": 232.29573400000447, "decode": 364.3518020000016, "total": 1099.9296370000025, "peak": 222365372928, "greedy": [102459, 114618, 86837, 122643, 148013, 148013, 135097, 75106, 25296, 116912, 65117, 150935], "calls": {"norm": 18, "gap_pre": 18, "direct": 94, "odd_pv": 45, "graph": 470, "even_pv": 27}}
+{"end": 524288, "rep": 0, "variant": "candidate", "q512": 503.3508189999978, "q160": 232.48607500000418, "decode": 318.08553799999834, "total": 1053.9224320000003, "peak": 222372694528, "greedy": [102459, 114618, 86837, 122643, 148013, 148013, 135097, 75106, 25296, 116912, 65117, 150935], "calls": {"norm": 18, "gap_pre": 18, "direct": 94, "project_q1": 72, "odd_pv": 45, "graph": 470, "even_pv": 27}}
+{"end": 524288, "rep": 0, "comparison": "candidate", "neq": 0, "logits": 1830912, "greedy_matches": 12}
+{"end": 524288, "rep": 1, "variant": "candidate", "q512": 502.8437530000005, "q160": 232.9513469999966, "decode": 318.1291460000041, "total": 1053.9242460000012, "peak": 222365372928, "greedy": [102459, 114618, 86837, 122643, 148013, 148013, 135097, 75106, 25296, 116912, 65117, 150935], "calls": {"norm": 18, "gap_pre": 18, "direct": 94, "project_q1": 72, "odd_pv": 45, "graph": 470, "even_pv": 27}}
+{"end": 524288, "rep": 1, "variant": "baseline", "q512": 504.1481889999986, "q160": 232.21467800000534, "decode": 364.1561919999958, "total": 1100.5190589999997, "peak": 222372694528, "greedy": [102459, 114618, 86837, 122643, 148013, 148013, 135097, 75106, 25296, 116912, 65117, 150935], "calls": {"norm": 18, "gap_pre": 18, "direct": 94, "odd_pv": 45, "graph": 470, "even_pv": 27}}
+{"end": 524288, "rep": 1, "comparison": "candidate", "neq": 0, "logits": 1830912, "greedy_matches": 12}
+{"end": 524288, "rep": 2, "variant": "baseline", "q512": 503.52347000000464, "q160": 232.9245439999994, "decode": 365.23099099999706, "total": 1101.679005000001, "peak": 222365372928, "greedy": [102459, 114618, 86837, 122643, 148013, 148013, 135097, 75106, 25296, 116912, 65117, 150935], "calls": {"norm": 18, "gap_pre": 18, "direct": 94, "odd_pv": 45, "graph": 470, "even_pv": 27}}
+{"end": 524288, "rep": 2, "variant": "candidate", "q512": 503.4168870000002, "q160": 233.00889900000504, "decode": 319.38973799999803, "total": 1055.8155240000033, "peak": 222372694528, "greedy": [102459, 114618, 86837, 122643, 148013, 148013, 135097, 75106, 25296, 116912, 65117, 150935], "calls": {"norm": 18, "gap_pre": 18, "direct": 94, "project_q1": 72, "odd_pv": 45, "graph": 470, "even_pv": 27}}
+{"end": 524288, "rep": 2, "comparison": "candidate", "neq": 0, "logits": 1830912, "greedy_matches": 12}
