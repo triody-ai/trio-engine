@@ -186,8 +186,9 @@ Send `session.resume` with `session_id`, `resume_token`, `event_id`,
 returns current progress and pending and settled IDs, then replays missing
 events. A repeated commit returns its original terminal event without a new
 sample. Ignore duplicate event IDs. Check the returned revision before
-submitting any new input. Replay covers 8,192 events. The Session retains
-up to 8,192 submission keys and media identities. A disconnected Session
+submitting any new input. Replay covers 8,192 events. By default the Session
+retains up to 8,192 submission keys and 8,192 media identities across all
+Windows. Rotating does not replenish these default limits. A disconnected Session
 expires after five minutes. Five minutes of transport inactivity also
 detaches a writer. Expiration, server restart or an unavailable replay
 range requires reconstruction. Explicit close releases the Session.
@@ -197,6 +198,49 @@ next Window number, instructions, read-only items numbered from 1,
 `through_seq` and `media_ids` to rebind. For an empty snapshot use `items: []`
 and `through_seq: 0`. Wait for `window.ready` before writing to that
 Window. A failed rotation leaves the old history intact.
+
+### Long sessions
+
+Request `window_retention` in `session.open.optional` or `required`. Apply
+these rules only if `session.ready.capabilities` includes it. A resume
+preserves the negotiated mode. The event replay limit stays at 8,192.
+
+- Include `window` on every append, upload, commit and rotation. Prefix
+  each `commit_id` with the **source** Window's decimal number, a colon and
+  a unique nonempty suffix. A UUID is optional. For example, to rotate
+  from 7 to 8 send `window: 8` with `commit_id: "7:rotate"`.
+- Use `<mime_type>:<lowercase SHA-256 hex of bytes>` for uploaded
+  `media_id` values. The optional `sha256` field contains just the digest.
+  Reupload released content under the same ID only with identical bytes
+  and MIME type. For server-encoded `track.bind` use
+  `<source window>:track:<unique suffix>`. Such IDs can only be uploaded
+  in the source Window. Explicitly rebind them to keep using the selected
+  bytes in a later Window.
+- Before rotating, settle pending submissions and reconcile device receipts.
+  Each successful rotation retains the current and preceding source Windows'
+  keys, fingerprints and terminal results, including the rotation itself.
+  Retry an unacknowledged rotation unchanged. A retry outside those two
+  Windows fails with `stale_window`. Reconcile against durable events and
+  device receipts before reconstructing. Never assign an uncertain action
+  a fresh key to get past a rejection.
+
+For both modes, `flow.update.available_commits` counts new ordinary keys,
+`available_rotations` counts new rotation keys, and `available_batches`
+limits queued work. A new ordinary submission needs both a commit and a
+batch credit. `available_objects` counts new media IDs. Completing an
+existing upload and retrying a retained key need no new identity credit.
+
+With `window_retention`, rotate before exceeding `limits.max_items` input
+sequence numbers or `limits.max_commits` keys (8,192 each per Window).
+At zero ordinary credits the server reserves eight extra rotation keys.
+Pre-admission snapshot validation errors leave the reserve intact.
+Retryable failures pin the original fingerprint. Repair the cause and
+reuse the same key and body even with zero new-key credits. If no valid
+retry remains and rotation credits run out, reconstruct in a new Session
+after reconciling all pending work. Without this capability use that same
+handoff before exhausting the session-wide limits.
+
+### Inference accounting
 
 Resident inference state may be evicted while logical history survives.
 On the next native invocation the engine reuses matching positions or
