@@ -11,6 +11,7 @@ import time
 from collections import deque
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
+from itertools import chain
 
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
@@ -35,6 +36,7 @@ log = logging.getLogger(__name__)
 VERSION = "0.1"
 CAPS = ("text", "image", "audio", "tool", "first_eos", "resume", "window", "flow")
 PIPELINE = 8
+ROTATION_RESERVE = 8
 REPLAY = 8192
 TTL = 300
 POLICIES = ("none", "auto", "required")
@@ -63,6 +65,7 @@ class Submission:
     terminal: dict | None = None
     response: str | None = None
     cancelling: bool = False
+    pinned: bool = False
 
 
 class Writer:
@@ -94,7 +97,10 @@ class Session:
         optional = msg.get("optional", [])
         if not isinstance(optional, list) or not all(isinstance(x, str) for x in optional):
             raise Fault("invalid_capabilities")
-        self.capabilities = CAPS + (("audio_lookback",) if "audio_lookback" in required + optional else ())
+        self.capabilities = CAPS + tuple(
+            cap for cap in ("audio_lookback", "window_retention") if cap in required + optional
+        )
+        self.window_retention = "window_retention" in self.capabilities
         if missing := set(required).difference(self.capabilities):
             raise Fault("missing_capabilities", missing=sorted(missing))
         self.id, self.token = secrets.token_hex(16), secrets.token_hex(32)
@@ -118,7 +124,9 @@ class Session:
         self.log = deque(maxlen=REPLAY)
         self.submissions = {}
         self.retry_digests = {}
-        self.media = Media()
+        self.previous_submissions = {}
+        self.previous_digests = {}
+        self.media = Media(content_addressed=self.window_retention)
         self.staged = {}
         self.staged_bytes = 0
         self.pending = deque()
@@ -143,6 +151,9 @@ class Session:
             context_capacity=self.live.context,
             context_used=self.used,
         )
+
+    def lookup(self, key):
+        return self.submissions.get(key) or self.previous_submissions.get(key)
 
     def attach(self, writer, msg, *, resume):
         cursor = 0
@@ -172,11 +183,7 @@ class Session:
         if not isinstance(ids, list) or len(ids) > 256:
             raise Fault("invalid_commit_ids")
         settled = [
-            k
-            for k in ids
-            if identifier(k) in self.submissions
-            and self.submissions[k].terminal
-            and self.submissions[k].terminal["type"] != "error"
+            k for k in ids if (job := self.lookup(identifier(k))) and job.terminal and job.terminal["type"] != "error"
         ]
         if self.writer:
             self.writer.stop()
@@ -199,6 +206,8 @@ class Session:
                 max_tokens=self.limit,
                 max_objects=1024,
                 max_events=REPLAY,
+                max_commits=MAX_ITEMS,
+                max_items=MAX_ITEMS,
             ),
             capabilities=self.capabilities,
             resume_token=self.token,
@@ -225,13 +234,20 @@ class Session:
             self.writer.offer(dict(event, writer_id=self.writer.id))
         return event
 
+    def commit_slots(self, rotate=False):
+        reserve = ROTATION_RESERVE if rotate and self.window_retention else 0
+        return max(0, MAX_ITEMS + reserve - len(self.submissions) - len(self.retry_digests))
+
     def flow(self):
+        rotations = self.commit_slots(rotate=True)
         self.send(
             "flow.update",
             available_bytes=MAX_MEDIA - self.media.reserved,
-            available_objects=1024 - len(self.media.uploads),
+            available_objects=self.media.available_objects(),
+            available_commits=self.commit_slots(),
+            available_rotations=rotations,
             retention="window",
-            available_batches=PIPELINE - len(self.pending),
+            available_batches=min(PIPELINE - len(self.pending), rotations),
             context_remaining=max(0, self.live.context - self.used),
             **self.progress(),
         )
@@ -274,17 +290,19 @@ class Session:
                     self.current.cancelling = True
                     self.generation.cancel()
                 return True
-            for job in reversed(self.submissions.values()):
+            for job in chain(reversed(self.submissions.values()), reversed(self.previous_submissions.values())):
                 if job.response == rid and job.terminal:
                     self.writer.offer(dict(job.terminal, writer_id=self.writer.id))
                     return True
             raise Fault("unknown_response")
+        if self.window_retention and "window" not in msg:
+            raise Fault("stale_window")
         if kind in ("input.commit", "window.rotate"):
             key = identifier(msg.get("commit_id"))
             digest = fingerprint(msg)
-            if self.retry_digests.get(key, digest) != digest:
+            if self.retry_digests.get(key, self.previous_digests.get(key, digest)) != digest:
                 raise Fault("commit_conflict")
-            if job := self.submissions.get(key):
+            if job := self.lookup(key):
                 if job.digest != digest:
                     raise Fault("commit_conflict")
                 if job.terminal is not None:
@@ -293,6 +311,10 @@ class Session:
                     self.flow()
                 return True
             rotate = kind == "window.rotate"
+            if self.window_retention:
+                source, _, suffix = key.partition(":")
+                if source != str(self.window) or not suffix:
+                    raise Fault("stale_window")
             if self.needs_rotation and not rotate:
                 raise Fault("recovery_required")
             if integer(msg.get("window", self.window), 1) != self.window + int(rotate):
@@ -304,7 +326,7 @@ class Session:
                 raise Fault("invalid_policy")
             if len(self.pending) >= PIPELINE:
                 raise Fault("backpressure", retry=True, retry_after_ms=25)
-            if key not in self.retry_digests and len(self.submissions) + len(self.retry_digests) >= MAX_ITEMS:
+            if key not in self.retry_digests and not self.commit_slots(rotate):
                 raise Fault("history_capacity")
             if self.pending and (
                 rotate or self.pending[-1][0].policy != "none" or msg.get("after_commit_id") != self.pending[-1][0].key
@@ -312,8 +334,8 @@ class Session:
                 raise Fault("busy", retry=True)
             if "after_commit_id" in msg and "base_revision" in msg:
                 raise Fault("revision_conflict")
-            self.retry_digests.pop(key, None)
-            job = self.submissions[key] = Submission(key, digest, policy)
+            retry = self.retry_digests.pop(key, None)
+            job = self.submissions[key] = Submission(key, digest, policy, pinned=retry is not None)
             self.pending.append((job, msg))
             if not self.task:
                 self.task = asyncio.create_task(self.drain())
@@ -350,6 +372,8 @@ class Session:
                 except Exception:
                     log.exception("Live submission failed")
                     job.terminal = self.reject(Fault("execution_failed"), job.key)
+                if self.window_retention and job.policy == "rotate" and not job.pinned:
+                    self.submissions.pop(job.key, None)
                 self.pending.popleft()
                 self.current = None
                 self.flow()
@@ -414,6 +438,7 @@ class Session:
             raise Fault("unavailable", retry=True, retry_after_ms=100)
         if 1000 * (time.monotonic() - start) >= timeout:
             raise Fault("deadline_exceeded", retry=True, committed=False)
+        job.pinned = True
         self.live.active += 1
         stats = dict(
             prompt_tokens=positions,
@@ -428,6 +453,9 @@ class Session:
                         pass
                 if rotate:
                     self.instructions = instructions
+                    if self.window_retention:
+                        self.previous_submissions, self.submissions = self.submissions, {}
+                        self.previous_digests, self.retry_digests = self.retry_digests, {}
                     self.window += 1
                     self.needs_rotation = False
                     self.accepted = through

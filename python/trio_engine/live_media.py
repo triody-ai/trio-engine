@@ -104,12 +104,22 @@ class Upload:
 
 
 class Media:
-    def __init__(self):
+    def __init__(self, *, content_addressed=False):
         self.uploads: dict[str, Upload] = {}
         self.data: dict[str, bytes] = {}
         self.changed = asyncio.Event()
         self.reserved = 0
         self.identities = {}
+        self.content_addressed = content_addressed
+
+    def available_objects(self):
+        free = 1024 - len(self.uploads)
+        if self.content_addressed:
+            return free
+        remaining = MAX_ITEMS - len(self.identities)
+        if remaining < 1024:
+            remaining -= sum(k not in self.identities for k in self.uploads)
+        return min(free, remaining)
 
     def put(self, header, block):
         key = identifier(header.get("media_id"))
@@ -121,8 +131,15 @@ class Media:
         digest = header.get("sha256")
         if digest is not None and (not isinstance(digest, str) or len(digest) != 64):
             raise Fault("invalid_digest")
+        track = self.content_addressed and ":track:" in key
+        if track:
+            source, _, suffix = key.partition(":track:")
+            if source != str(header.get("window")) or not suffix:
+                raise Fault("stale_window")
         obj = self.uploads.get(key)
         if obj is None:
+            if key not in self.identities and not self.available_objects():
+                raise Fault("media_capacity")
             if size + self.reserved > MAX_MEDIA or len(self.uploads) >= 1024:
                 raise Fault("media_capacity")
             obj = self.uploads[key] = Upload(mime, size, digest)
@@ -148,14 +165,15 @@ class Media:
         if (
             (digest and digest != fingerprint)
             or (prior and prior != (mime, fingerprint))
-            or (not prior and len(self.identities) >= MAX_ITEMS)
+            or (self.content_addressed and not track and key != f"{mime}:{fingerprint}")
         ):
             del self.uploads[key]
             self.reserved -= size
             if digest and digest != fingerprint:
                 raise Fault("digest_mismatch")
-            raise Fault("media_conflict" if prior else "media_capacity")
-        self.identities[key] = (mime, fingerprint)
+            raise Fault("media_conflict")
+        if not self.content_addressed:
+            self.identities[key] = (mime, fingerprint)
         obj.ready_at = time.monotonic()
         self.data[key] = raw
         obj.blocks.clear()
@@ -183,7 +201,7 @@ class Media:
         ready_at = max((self.uploads[k].ready_at for k in ids), default=0.0)
         if rebind is None:
             return self, ready_at
-        new = Media()
+        new = Media(content_addressed=self.content_addressed)
         new.identities = self.identities
         for k in rebind:
             new.data[k], new.uploads[k] = self.data[k], self.uploads[k]

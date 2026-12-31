@@ -669,3 +669,217 @@ def test_old_media_reupload_verifies_identity_after_rotation(client):
         ws.send_bytes(packet(b"original", window=2))
         assert read(ws, "media.ready")["window"] == 2
         assert not client.worker.calls
+
+
+WINDOWED = dict(OPEN, optional=["window_retention"])
+
+
+def rotate(window, revision):
+    return dict(type="window.rotate", commit_id=f"{window}:rotate", window=window + 1, base_revision=revision)
+
+
+def test_window_retention_crosses_session_limits(client):
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        ready = start(ws, WINDOWED)
+        assert "window_retention" in ready["capabilities"]
+        assert ready["limits"]["max_commits"] == 8192
+        revision = "r0"
+        for window in range(1, 130):
+            if window <= 8:
+                for i in range(1024):
+                    image = io.BytesIO()
+                    Image.new("RGB", (8, 8), (window, i // 256, i % 256)).save(image, format="PNG")
+                    raw = image.getvalue()
+                    key = "image/png:" + hashlib.sha256(raw).hexdigest()
+                    ws.send_bytes(packet(raw, key=key, window=window))
+                    assert read(ws, "media.ready")["media_id"] == key
+            for n in range(1, 64):
+                ws.send_json(commit(n, commit_id=f"{window}:{n}", policy="none", window=window, base_revision=revision))
+                read(ws, "input.accepted")
+                read(ws, "input.committed")
+                revision = read(ws, "input.applied")["revision"]
+            ws.send_json(rotate(window, revision))
+            revision = read(ws, "window.ready")["revision"]
+        assert revision == "r8256"
+        flow = ws.receive_json()
+        assert flow["available_commits"] == 8192 and flow["available_objects"] == 1024
+        image = io.BytesIO()
+        Image.new("RGB", (96, 96), "blue").save(image, format="PNG")
+        raw = image.getvalue()
+        key = "image/png:" + hashlib.sha256(raw).hexdigest()
+        ws.send_bytes(packet(raw, key=key, window=130))
+        assert read(ws, "media.ready")["window"] == 130
+        visual = dict(item(1), parts=[dict(type="image", media_id=key)])
+        ws.send_json(commit(commit_id="130:1", window=130, policy="none", base_revision=revision, items=[visual]))
+        read(ws, "input.accepted")
+        read(ws, "input.committed")
+        assert read(ws, "input.applied")["revision"] == "r8257"
+        assert len(client.worker.calls) == 129 * 63 + 1
+
+
+def test_window_retention_lost_rotation_and_expired_keys(client, monkeypatch):
+    monkeypatch.setattr("trio_engine.live_protocol.MAX_ITEMS", 2)
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        ready = start(ws, dict(OPEN, required=["window_retention"]))
+        msg = commit(commit_id="1:a")
+        ws.send_json(msg)
+        for kind in (
+            "input.accepted",
+            "input.committed",
+            "response.started",
+            "input.applied",
+            "output.delta",
+            "output.item_done",
+        ):
+            read(ws, kind)
+        done = read(ws, "response.done")
+        assert ws.receive_json()["available_commits"] == 1
+        retry = commit(2, commit_id="1:b", base_revision="r2", max_queue_ms=0)
+        ws.send_json(retry)
+        cursor = read(ws, "input.accepted")["event_id"]
+        assert read(ws, "error")["code"] == "deadline_exceeded"
+        flow = ws.receive_json()
+        assert flow["available_commits"] == 0 and flow["available_batches"] > 0
+        ws.send_json(dict(retry, commit_id="1:c"))
+        assert read(ws, "error")["code"] == "history_capacity"
+        ws.send_json(dict(rotate(1, "r1"), commit_id="1:bad"))
+        assert read(ws, "error")["code"] == "revision_conflict"
+        rot = rotate(1, "r2")
+        ws.send_json(rot)
+        read(ws, "window.ready")  # Client lost this ACK before persisting its cursor.
+        client.worker.owner = None
+        with client.websocket_connect(URL, headers=AUTH) as other:
+            resumed = start(other, dict(resume(ready, cursor), revision="r2", commit_ids=["1:a", "1:rotate"]))
+            assert resumed["recovery"] == "history"
+            assert resumed["settled_commit_ids"] == ["1:a", "1:rotate"]
+            ack = read(other, "window.ready")
+            assert ack["revision"] == "r3"
+            for original, expected in [(rot, ack), (msg, done)]:
+                other.send_json(original)
+                assert read(other, expected["type"]) == dict(expected, writer_id=resumed["writer_id"])
+                other.send_json(dict(original, max_tokens=5))
+                assert read(other, "error")["code"] == "commit_conflict"
+            other.send_json(dict(retry, max_queue_ms=10))
+            assert read(other, "error")["code"] == "commit_conflict"
+            other.send_json(dict(msg, writer_id=ready["writer_id"]))
+            assert read(other, "error")["code"] == "stale_writer"
+            other.send_json(rotate(2, "r3"))
+            read(other, "window.ready")
+            for stale in (
+                msg,
+                rot,
+                retry,
+                dict(msg, window=3, base_revision="r4"),
+                dict(rot, window=4, base_revision="r4"),
+            ):
+                other.send_json(stale)
+                assert read(other, "error")["code"] == "stale_window"
+            omitted = dict(msg, base_revision="r4", commit_id="3:a")
+            del omitted["window"]
+            other.send_json(omitted)
+            assert read(other, "error")["code"] == "stale_window"
+            assert len(client.worker.calls) == 1
+            other.send_json(dict(omitted, window=3, policy="none"))
+            read(other, "input.accepted")
+            read(other, "input.committed")
+            assert read(other, "input.applied")["revision"] == "r5"
+
+
+def test_window_retention_binds_id_to_mime_and_content(client, monkeypatch):
+    monkeypatch.setattr("trio_engine.live_media.MAX_ITEMS", 1)
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws, WINDOWED)
+        key = "image/png:" + hashlib.sha256(b"original").hexdigest()
+        ws.send_bytes(packet(b"original", key=key))
+        read(ws, "media.ready")
+        ws.send_json(rotate(1, "r0"))
+        read(ws, "window.ready")
+        for raw, mime in [(b"different", "image/png"), (b"original", "image/jpeg")]:
+            ws.send_bytes(packet(raw, key=key, window=2, mime=mime))
+            assert read(ws, "error")["code"] == "media_conflict"
+        ws.send_bytes(packet(b"original", key=key, window=2))
+        read(ws, "media.ready")
+        other = "image/png:" + hashlib.sha256(b"another").hexdigest()
+        ws.send_bytes(packet(b"another", key=other, window=2))
+        assert read(ws, "media.ready")["media_id"] == other
+
+
+def test_legacy_exhaustion_reports_real_credits(client, monkeypatch):
+    monkeypatch.setattr("trio_engine.live_protocol.MAX_ITEMS", 1)
+    monkeypatch.setattr("trio_engine.live_media.MAX_ITEMS", 1)
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        ready = start(ws)
+        assert "window_retention" not in ready["capabilities"]
+        ws.send_bytes(packet(b"original"))
+        read(ws, "media.ready")
+        assert ws.receive_json()["available_objects"] == 0
+        ws.send_json(dict(rotate(1, "r0"), commit_id="rot"))
+        ack = read(ws, "window.ready")
+        flow = ws.receive_json()
+        assert flow["available_objects"] == flow["available_commits"] == flow["available_batches"] == 0
+        ws.send_json(dict(rotate(1, "r0"), commit_id="rot"))
+        assert read(ws, "window.ready") == ack
+        ws.send_bytes(packet(b"original", window=2))
+        read(ws, "media.ready")
+        ws.send_bytes(packet(b"new", window=2, key="b"))
+        assert read(ws, "error")["code"] == "media_capacity"
+
+
+def test_window_retention_rotation_reserve_is_bounded_and_retryable(client, monkeypatch):
+    monkeypatch.setattr("trio_engine.live_protocol.MAX_ITEMS", 1)
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws, WINDOWED)
+        ws.send_json(commit(commit_id="1:a", policy="none"))
+        read(ws, "input.accepted")
+        read(ws, "input.committed")
+        read(ws, "input.applied")
+        assert ws.receive_json()["available_rotations"] == 8
+        for n in range(12):
+            ws.send_json(dict(rotate(1, "r0"), commit_id=f"1:bad{n}"))
+            assert read(ws, "error")["code"] == "revision_conflict"
+            assert ws.receive_json()["available_rotations"] == 8
+        for n in range(7):
+            ws.send_json(dict(rotate(1, "r1"), commit_id=f"1:expired{n}", max_queue_ms=0))
+            assert read(ws, "error")["code"] == "deadline_exceeded"
+            assert ws.receive_json()["available_rotations"] == 7 - n
+        rot = dict(rotate(1, "r1"), media_ids=["image/png:" + hashlib.sha256(b"new").hexdigest()])
+        ws.send_json(rot)
+        assert read(ws, "media.missing")["media_ids"] == rot["media_ids"]
+        assert ws.receive_json()["available_rotations"] == 0
+        ws.send_json(dict(rot, commit_id="1:another"))
+        assert read(ws, "error")["code"] == "history_capacity"
+        ws.send_json(dict(rot, media_ids=[]))
+        assert read(ws, "error")["code"] == "commit_conflict"
+        ws.send_bytes(packet(b"new", key=rot["media_ids"][0]))
+        read(ws, "media.ready")
+        ws.send_json(rot)
+        assert read(ws, "window.ready")["revision"] == "r2"
+        flow = ws.receive_json()
+        assert flow["available_commits"] == 1 and flow["available_rotations"] == 9
+
+
+def test_window_retention_explicit_track_binding(client):
+    stream = io.BytesIO()
+    Image.new("RGB", (96, 96)).save(stream, format="PNG")
+    raw = stream.getvalue()
+    key = "1:track:selected-frame"
+    with client.websocket_connect(URL, headers=AUTH) as ws:
+        start(ws, WINDOWED)
+        ws.send_bytes(packet(raw, key=key))
+        read(ws, "media.ready")
+        ws.send_bytes(packet(raw[::-1], key=key))
+        assert read(ws, "error")["code"] == "media_conflict"
+        ws.send_json(dict(rotate(1, "r0"), media_ids=[key]))
+        read(ws, "window.ready")
+        visual = dict(item(1), parts=[dict(type="image", media_id=key)])
+        ws.send_json(commit(commit_id="2:view", window=2, base_revision="r1", items=[visual], policy="none"))
+        read(ws, "input.accepted")
+        read(ws, "input.committed")
+        read(ws, "input.applied")
+        ws.send_json(rotate(2, "r2"))
+        read(ws, "window.ready")
+        for data in (raw, raw[::-1]):
+            ws.send_bytes(packet(data, key=key, window=3))
+            assert read(ws, "error")["code"] == "stale_window"
+        ws.send_bytes(packet(raw, key="3:track:selected-frame", window=3))
+        assert read(ws, "media.ready")["window"] == 3
