@@ -212,10 +212,13 @@ preserves the negotiated mode. The event replay limit stays at 8,192.
 - Use `<mime_type>:<lowercase SHA-256 hex of bytes>` for uploaded
   `media_id` values. The optional `sha256` field contains just the digest.
   Reupload released content under the same ID only with identical bytes
-  and MIME type. For server-encoded `track.bind` use
-  `<source window>:track:<unique suffix>`. Such IDs can only be uploaded
-  in the source Window. Explicitly rebind them to keep using the selected
-  bytes in a later Window.
+  and MIME type.
+- When the server encodes a `track.bind` selection, the client cannot
+  predict the digest. Use `<source window>:track:<unique suffix>`.
+  Both `track.bind` and raw `media.put` accept this form. It binds the
+  first completed upload's MIME type and bytes to that ID in the source
+  Window. Only an explicit rebind can carry those bytes forward. Once
+  released, a scoped ID cannot be uploaded again in a later Window.
 - Before rotating, settle pending submissions and reconcile device receipts.
   Each successful rotation retains the current and preceding source Windows'
   keys, fingerprints and terminal results, including the rotation itself.
