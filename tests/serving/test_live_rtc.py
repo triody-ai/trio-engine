@@ -15,7 +15,7 @@ from trio_engine.live_rtc import rtc_routes, shutdown
 rtc = pytest.importorskip("aiortc")
 
 
-async def exercise(run, client_task, *, ordered=True, tracks=()):
+async def exercise(run, client_task, *, ordered=True, tracks=(), setup="actpass"):
     hub = SimpleNamespace(run=run)
     app = Starlette(routes=rtc_routes(hub), middleware=[Middleware(_Keyed, key="local")])
     pc = rtc.RTCPeerConnection(rtc.RTCConfiguration(iceServers=[]))
@@ -31,7 +31,9 @@ async def exercise(run, client_task, *, ordered=True, tracks=()):
         channel.on("open", lambda: all(c.readyState == "open" for c in channels) and opened.set())
 
     try:
-        await pc.setLocalDescription(await pc.createOffer())
+        offer = await pc.createOffer()
+        offer.sdp = offer.sdp.replace("a=setup:actpass", f"a=setup:{setup}")
+        await pc.setLocalDescription(offer)
         desc = pc.localDescription
         body = {"type": desc.type, "sdp": desc.sdp}
         if tracks:
@@ -46,6 +48,9 @@ async def exercise(run, client_task, *, ordered=True, tracks=()):
             assert answer.status_code == 200
             negotiated = answer.json()
             assert negotiated.pop("tracks", []) == body.get("tracks", [])
+            roles = [line for line in negotiated["sdp"].splitlines() if line.startswith("a=setup:")]
+            expected = "active" if setup == "passive" else "passive"
+            assert roles == [f"a=setup:{expected}"] * (1 + len(tracks))
             await pc.setRemoteDescription(rtc.RTCSessionDescription(**negotiated))
         if ordered:
             await opened.wait()
@@ -55,7 +60,8 @@ async def exercise(run, client_task, *, ordered=True, tracks=()):
         await shutdown(hub)
 
 
-def test_live_data_channels(monkeypatch):
+@pytest.mark.parametrize("setup", ["actpass", "active", "passive"])
+def test_live_data_channels(monkeypatch, setup):
     monkeypatch.delenv("TRIO_LIVE_ICE_SERVERS", raising=False)
     obj = {"type": "window.rotate", "instructions": "你好!" * 60000}
     encoded = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
@@ -86,6 +92,20 @@ def test_live_data_channels(monkeypatch):
         assert bytes(result) == encoded
         assert json.loads(await replies.get()) == {"type": "session.closed"}
 
+    asyncio.run(asyncio.wait_for(exercise(run, client, setup=setup), 15))
+
+
+def test_idle_peer_closes_when_hub_returns(monkeypatch):
+    monkeypatch.delenv("TRIO_LIVE_ICE_SERVERS", raising=False)
+    connected = asyncio.Event()
+
+    async def run(receive, send):
+        await connected.wait()
+
+    async def client(control, media, replies, closed):
+        connected.set()
+        await asyncio.wait_for(closed.wait(), 2)
+
     asyncio.run(asyncio.wait_for(exercise(run, client), 15))
 
 
@@ -109,7 +129,8 @@ def test_live_channel_rejects_invalid_frames(monkeypatch, fault):
     assert all(item is None for item in received)
 
 
-def test_selected_tracks(monkeypatch):
+@pytest.mark.parametrize("window", [1, 3], ids=["open", "resume_with_replay"])
+def test_selected_tracks(monkeypatch, window):
     import io
     import wave
 
@@ -136,13 +157,15 @@ def test_selected_tracks(monkeypatch):
     monkeypatch.setattr(rtc.RTCPeerConnection, "addTransceiver", add)
 
     async def run(receive, send):
-        await send({"type": "session.ready", "window": 1})
+        await send({"type": "session.ready", "window": window})
+        if window == 3:
+            await send({"type": "window.ready", "window": 2})
         for kind in ("video", "audio"):
             raw = await receive()
             n = int.from_bytes(raw[:4], "big")
             header = json.loads(raw[4 : 4 + n])
             data = raw[4 + n :]
-            assert header["type"] == "media.put"
+            assert header["type"] == "media.put" and header["window"] == window
             assert header["media_id"] == kind and header["total_bytes"] == len(data)
             if kind == "video":
                 assert data.startswith(b"\x89PNG")
@@ -154,6 +177,8 @@ def test_selected_tracks(monkeypatch):
 
     async def client(control, media, replies, closed):
         assert json.loads(await replies.get())["type"] == "session.ready"
+        if window == 3:
+            assert json.loads(await replies.get()) == {"type": "window.ready", "window": 2}
         for kind in ("video", "audio"):
             while ssrc[kind] not in timestamps:
                 await asyncio.sleep(0.005)
@@ -161,7 +186,7 @@ def test_selected_tracks(monkeypatch):
                 type="track.bind",
                 kind=kind,
                 media_id=kind,
-                window=1,
+                window=window,
                 rtp_timestamp=timestamps[ssrc[kind]],
                 samples=1920,
             )
@@ -175,3 +200,77 @@ def test_selected_tracks(monkeypatch):
         assert json.loads(await replies.get())["code"] == "invalid_track_binding"
 
     asyncio.run(asyncio.wait_for(exercise(run, client, tracks=sources), 10))
+
+
+def test_cancel_during_missing_track(monkeypatch):
+    monkeypatch.delenv("TRIO_LIVE_ICE_SERVERS", raising=False)
+    cancel = json.dumps({"type": "response.cancel", "response_id": "r1", "writer_id": "w1"})
+    commit = json.dumps({"type": "input.commit", "commit_id": "c1"})
+    rotate = json.dumps({"type": "window.rotate", "window": 2})
+    received = []
+
+    async def run(receive, send):
+        await send({"type": "session.ready", "window": 1})
+        received.append(await receive())
+        await send({"type": "response.done", "outcome": "cancelled"})
+        received.extend([await receive(), await receive()])
+        await send({"type": "window.ready", "window": 2})
+
+    async def client(control, media, replies, closed):
+        assert json.loads(await replies.get())["type"] == "session.ready"
+        for media_id in ("a", "b"):
+            control.send(
+                json.dumps(dict(type="track.bind", kind="video", media_id=media_id, window=1, rtp_timestamp=17))
+            )
+        control.send(commit)
+        control.send(cancel)
+        control.send(rotate)
+        assert json.loads(await replies.get()) == {"type": "response.done", "outcome": "cancelled"}
+        for media_id in ("a", "b"):
+            event = json.loads(await replies.get())
+            assert event["type"] == "media.missing" and event["media_ids"] == [media_id]
+        assert json.loads(await replies.get()) == {"type": "window.ready", "window": 2}
+
+    asyncio.run(asyncio.wait_for(exercise(run, client, tracks=[rtc.VideoStreamTrack()]), 10))
+    assert received == [cancel, commit, rotate]
+
+
+@pytest.mark.parametrize("limit", ["packets", "bytes"])
+def test_pending_track_honors_backpressure(monkeypatch, limit):
+    from trio_engine import live_rtc
+    from trio_engine.live_tracks import Tracks
+
+    monkeypatch.delenv("TRIO_LIVE_ICE_SERVERS", raising=False)
+    if limit == "packets":
+        monkeypatch.setattr(live_rtc, "MAX_PACKETS", 3)
+    else:
+        monkeypatch.setattr(live_rtc, "MAX_EVENT", 256)
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    received = []
+
+    async def select(*args):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(Tracks, "select", select)
+
+    async def run(receive, send):
+        await send({"type": "session.ready", "window": 1})
+        received.append(await receive())
+
+    async def client(control, media, replies, closed):
+        await replies.get()
+        bind = dict(type="track.bind", kind="video", media_id="absent", window=1, rtp_timestamp=17)
+        control.send(json.dumps(bind))
+        await started.wait()
+        for _ in range(4):
+            control.send(json.dumps({**bind, "media_id": "x" * 50}))
+        await closed.wait()
+        await finished.wait()
+
+    asyncio.run(asyncio.wait_for(exercise(run, client, tracks=[rtc.VideoStreamTrack()]), 10))
+    assert received == [None]
